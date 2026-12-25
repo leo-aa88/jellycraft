@@ -23,6 +23,7 @@ Run `npm ci` once, plus `npx playwright install --only-shell chromium`. Then:
 | Command                | Runs                                                                                             |
 | ---------------------- | ------------------------------------------------------------------------------------------------ |
 | `npm run lint`         | Lint and formatting                                                                              |
+| `npm test`             | Unit and integration tests, in Node                                                              |
 | `npm run test:compare` | The game against the frozen original in `tests/baseline/`, with exact equality (about 2 minutes) |
 | `npm run test:browser` | Menus, keys, options, saving                                                                     |
 | `npm run check`        | Everything CI runs                                                                               |

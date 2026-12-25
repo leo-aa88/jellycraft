@@ -13,10 +13,11 @@
     "format": "prettier --write .",
     "test:compare": "node --test tests/comparison/*.test.js",
     "test:browser": "node --test tests/browser/*.test.js",
-    "check": "npm run lint && npm run build:check && npm run test:browser && npm run test:compare",
+    "check": "npm run lint && npm run build:check && npm test && npm run test:browser && npm run test:compare",
     "perf": "node tests/performance/frame-time.js",
     "build": "node scripts/build.js",
-    "build:check": "node scripts/build.js --check"
+    "build:check": "node scripts/build.js --check",
+    "test": "node --test \"tests/unit/**/*.test.js\" \"tests/integration/**/*.test.js\""
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
