@@ -49,7 +49,3 @@ O [AGENTS.md](AGENTS.md) explica como tudo está organizado.
 ## Licença
 
 [MIT](LICENSE)
-
----
-
-leo was here
