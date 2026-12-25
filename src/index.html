@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jelly Craft</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="water"></div><div id="ow"></div><div id="sap"></div>
+<div id="hud" class="hide">
+  <div id="info"></div>
+  <svg id="cross" viewBox="0 0 44 44"><circle cx="22" cy="22" r="3" stroke="#fff" style="fill:#fff;stroke:#0005;stroke-width:1.5"/><circle id="ring" cx="22" cy="22" r="15" stroke="#ffc93d" stroke-dasharray="94.3" stroke-dashoffset="94.3" transform="rotate(-90 22 22)" stroke-linecap="round" opacity="0"/></svg>
+  <div id="boss" class="hide"><span>Colosso de Argila</span><div><i id="bossF"></i></div></div>
+  <div id="toast" role="status"></div>
+  <div id="rag" class="hide">Você virou gelatina mole! R para levantar · Espaço para se debater · V muda a câmera</div>
+  <div id="name"></div>
+  <div id="stats"><div id="hp" role="img" aria-label="Vida"></div><div id="air"></div></div>
+  <div id="bar"></div>
+</div>
+
+<div id="menu" class="panel"><div class="card">
+  <h1 id="title" aria-label="Jelly Craft"></h1>
+  <p class="sub">Um mundo de blocos onde absolutamente tudo balança.</p>
+  <div class="btns"><button id="play">Jogar</button><button id="fresh" class="b2">Novo mundo</button></div>
+  <div class="grid">
+    <div>Andar <kbd>W A S D</kbd></div><div>Olhar <kbd>Mouse</kbd></div>
+    <div>Pular (segure para quicar) <kbd>Espaço</kbd></div><div>Correr <kbd>Shift</kbd></div>
+    <div>Quebrar / bater <kbd>Clique esquerdo</kbd></div><div>Colocar bloco <kbd>Clique direito</kbd></div>
+    <div>Virar ragdoll <kbd>R</kbd></div><div>Mudar câmera <kbd>V</kbd></div>
+    <div>Arremessar bloco mole <kbd>Q</kbd></div><div>Mochila e montagem <kbd>E</kbd></div>
+    <div>Escolher bloco <kbd>1 a 0 ou roda</kbd></div><div>Esticar bicho ou bloco solto <kbd>Segure o direito</kbd></div>
+    <div>Acender barril <kbd>Direito nela</kbd></div><div>Comer fruta (cura) <kbd>F</kbd></div><div>Agachar (não cai da borda) <kbd>C</kbd></div><div>Voar no modo livre <kbd>Espaço duas vezes</kbd></div><div>Pausar <kbd>Esc</kbd></div>
+  </div>
+  <div class="opts">
+    <label>Moleza da gelatina <input id="oWob" type="range" min="0.3" max="2" step="0.1"></label>
+    <label>Distância de visão <input id="oRd" type="range" min="3" max="9" step="1"></label>
+    <label>Sensibilidade do mouse <input id="oSens" type="range" min="0.3" max="2.5" step="0.1"></label>
+    <label>Volume <input id="oVol" type="range" min="0" max="1" step="0.05"></label>
+    <label>Sombras <input id="oSh" type="checkbox"></label>
+    <label>Queda dos blocos <select id="oGrav"><option value="1">Sem bloco embaixo, cai</option><option value="2">Aguenta vão de até 3</option><option value="0">Desligada</option></select></label>
+    <label>Visual pixelado <input id="oPx" type="checkbox"></label>
+    <label>Modo livre (tudo infinito, sem dano) <input id="oInf" type="checkbox"></label>
+  </div>
+</div></div>
+
+<div id="ghost" class="ico"></div>
+<div id="bag" class="panel hide"><div class="card">
+  <h2 id="bagT">Mochila</h2>
+  <div class="work"><div id="grid"></div><div class="arrow" aria-hidden="true">➜</div><div><div id="out"></div></div><div id="outN"></div></div>
+  <p class="hint">Arraste os materiais para a grade: o formato importa. Clique com o direito para tirar e no resultado para criar.</p>
+  <h3>Seus itens</h3><div id="inv"></div>
+  <h3>Barra rápida (arraste um item para cá)</h3><div id="hb"></div>
+  <h3>Livro de receitas (clique para montar na grade)</h3><div id="recs"></div>
+  <div class="btns" style="margin:16px 0 0"><button id="closeBag">Voltar ao jogo</button></div>
+</div></div>
+
+<script type="module" src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+{
+  "name": "jellycraft",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Um mundo de blocos onde absolutamente tudo balança.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "test:compare": "node --test tests/comparison/*.test.js",
+    "test:browser": "node --test tests/browser/*.test.js",
+    "check": "npm run lint && npm run build:check && npm test && npm run test:browser && npm run test:compare",
+    "perf": "node tests/performance/frame-time.js",
+    "build": "node scripts/build.js",
+    "build:check": "node scripts/build.js --check",
+    "test": "node --test \"tests/unit/**/*.test.js\" \"tests/integration/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "esbuild": "0.28.2",
+    "eslint": "10.17.0",
+    "eslint-plugin-import-x": "4.20.4",
+    "eslint-plugin-jsdoc": "63.3.3",
+    "globals": "17.15.1",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3"
+  }
+}
