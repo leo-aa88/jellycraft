@@ -224,13 +224,19 @@ export function installPageDriver({ seed = 12345 } = {}) {
     records,
     images,
     realNow,
-    /** Avança o jogo quadro a quadro e anota o estado em cada um. */
-    tick(count = 1, frameMs = FRAME_MS) {
+    /** Avança o jogo quadro a quadro, sem anotar nada; serve para medir o tempo dele. */
+    run(count, frameMs = FRAME_MS) {
       for (let i = 0; i < count; i++) {
         now += frameMs;
         runTimers();
         const callback = nextFrame;
         callback(now);
+      }
+    },
+    /** Avança o jogo quadro a quadro e anota o estado em cada um. */
+    tick(count = 1, frameMs = FRAME_MS) {
+      for (let i = 0; i < count; i++) {
+        driver.run(1, frameMs);
         tickHashes.push(hashText(JSON.stringify(readState())));
       }
     },

@@ -86,11 +86,15 @@ export class SoftBodyPhysics {
 
 /** Calcula o centro e a velocidade média do corpo. */
 function measure({ positions, velocities, center, averageVelocity }) {
-  center.fill(0);
-  averageVelocity.fill(0);
-  for (let i = 0; i < NUMBERS; i++) {
-    center[i % 3] += positions[i] / CORNERS;
-    averageVelocity[i % 3] += velocities[i] / CORNERS;
+  for (let axis = 0; axis < 3; axis++) {
+    let place = 0;
+    let speed = 0;
+    for (let i = axis; i < NUMBERS; i += 3) {
+      place += positions[i] / CORNERS;
+      speed += velocities[i] / CORNERS;
+    }
+    center[axis] = place;
+    averageVelocity[axis] = speed;
   }
 }
 

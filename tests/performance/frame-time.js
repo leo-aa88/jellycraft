@@ -7,7 +7,7 @@
  */
 import { CURRENT_URL, launchBrowser, openGame, ORIGINAL_URL } from '../support/browser.js';
 
-const ROUNDS = 12;
+const ROUNDS = 40;
 const versions = { original: ORIGINAL_URL, atual: CURRENT_URL };
 const browser = await launchBrowser();
 
@@ -34,7 +34,7 @@ const measure = (page) =>
       bodies.push(new Body('block', (i % 5) - 2, 53 + i / 5, -4, 0.8, 3));
     poke(0, 50, 0, 0, 5, 0, 5, 5);
     const start = driver.realNow();
-    driver.tick(120);
+    driver.run(120);
     return (driver.realNow() - start) / 120;
   });
 

@@ -4,7 +4,9 @@ Goal: turn the single 115 KB `index.html` into small ES modules with clear owner
 
 > **Hard rule: the game must work exactly as before.** Same gameplay, visuals, sound, controls, text and saves, and `index.html` still opens with a double-click. Every phase must match the original in an exact comparison, with no tolerance. A phase that doesn't match isn't merged. Existing bugs are kept too (section 9).
 
-## 1. Where the code is today
+> **Status:** phases 0 to 7 are done. Sections 1 and 4 describe the original code and the path taken; section 2 shows the structure as built. Still open: a manual play session with real audio and a real graphics card, turning on branch protection, and the frame time on a real graphics card.
+
+## 1. Where the code was
 
 Measured on commit `73c9876`:
 
@@ -63,68 +65,75 @@ index.html                 generated single-file game, committed; never edited b
 src/
   index.html               markup only
   style.css
-  main.js                  composition root: creates everything, wires it, starts the loop
-  game-loop.js             frame timing, fixed sub-steps, update order
-  core/                    math, vec3, quat, mat4, events (tiny synchronous emitter)
-  content/                 blocks, tools, recipes, foes, goals: data only
-  world/                   coords, noise, terrain, world, falling-blocks, water-flow, explosion
+  main.js                  creates everything, wires it, starts the loop
+  game-loop.js             frame timing and update order
+  core/                    math, vec3, quat, mat4, color, events (synchronous), game-clock
+  content/                 blocks, items, tools, recipes, goals: data only
+  world/                   coords, noise, terrain, world, falling-blocks, water-flow
   physics/                 jelly-field, point-collision, raycast, soft-body, particles
-  entities/                entity-list, critter, foe-update, spawner, projectiles
-    foes/                  spike, spit, roll, moth, stick, golem
-  player/                  player, movement, pose, ragdoll, survival, interaction
+  entities/                entity, critter, foe, foe-behavior, sap-balls, explosion, spawner
+    foes/                  spike, spit, roll, moth, stick, golem: one file each
+  player/                  player, movement, limbs, ragdoll, survival, aim, mining, hands
   inventory/               inventory, crafting-grid
   progress/                day-cycle, goals
-  render/                  gl, renderer, camera, sky, shadow, chunk-mesher, chunk-renderer
+  game/                    create-game (builds the page-free game), simulation (steps), new-world
+  render/                  renderer, camera, sky, shadow-map, chunk-mesher, chunk-renderer, …
     shaders/               common, terrain, entity, sky, line
     models/                soft-box, block-model, player-model, arm-model, foes/*
-  audio/                   synth, sfx, music
-  input/                   input, pointer-lock
-  ui/                      hud, toast, bag-screen, menu, icons
-  save/                    storage, save-game (schema and migration), options
+  audio/                   synth, sound-effects, sound-bindings (event → sound), music
+  input/                   input-state, controls, pointer-lock
+  ui/                      hud, bag-screen, menu, screens, status, interface-bindings, icons
+  save/                    storage, options, save-game, world-format (schema and migration)
+  debug/                   expose-game (window.JellyCraft) and its old short names
 package.json               commands and development-only tools
-.github/workflows/ci.yml   checks run on every pull request
+.github/workflows/         checks for every pull request, and a longer manual comparison
 scripts/build.js           bundles src/ into the root index.html
 tests/
   baseline/                frozen copy of the original game
   comparison/              old and new game run side by side
-  unit/                    one file per module, same folders as src/
-  integration/             several simulation modules together, no browser
+  unit/                    same folders as src/
+  integration/             whole games without a page, against the original
   browser/                 menus, input, saving and the built file in a real browser
+  performance/             time per frame against the original
+  support/                 test helpers
   fixtures/                saved worlds, including pre-v4 ones
 ```
 
 ### Dependency rule
 
 ```
-main  →  ui, render, audio, input  →  simulation  →  content, core
+main, game-loop  →  ui, render, audio, input, save  →  simulation  →  content, core
 ```
 
 "Simulation" is `world`, `physics`, `entities`, `player`, `inventory` and `progress`. It never imports from `ui`, `render`, `audio` or `input`. A lint rule enforces this and forbids import cycles.
 
 ### Key designs
 
-**Events instead of direct calls.** The simulation emits `player:hurt`, `block:broken`, `foe:died`, `message` and similar. Audio, HUD and camera shake subscribe in `main.js`. Dispatch is synchronous, so execution order doesn't change.
+**Events instead of direct calls.** The simulation emits `player:hurt`, `block:broken`, `foe:died`, `message` and similar. Audio, HUD and camera shake subscribe when `main.js` starts (`sound-bindings.js`, `interface-bindings.js`). Dispatch is synchronous, so execution order doesn't change.
 
-**World with one job.** `World` owns the seed, chunks and edits, and announces `block:changed`. Meshing, the jelly field, gravity, water and saving each react to it. Subscription order is fixed in `main.js` to match today's order inside `setB`.
+**World with one job.** `World` owns the seed, chunks and edits, and announces `block:changed`. Meshing, the jelly field, gravity, water and saving each react to it. Subscription order is fixed in `game/create-game.js` to match the original order inside `setB`.
 
-**One file per enemy.** Each registers the same shape, and shared behaviour (blinking, sunlight damage, contact) stays in `foe-update.js`:
+**One file per enemy.** Each exports the same shape, and shared behaviour (blinking, sunlight damage, contact) stays in `foe-behavior.js`:
 
 ```js
-export const golem = {
-  stats: { hp: 40, size: 2.2, taper: 0.16, contactDamage: 4, color: '#4d5a74' },
-  traits: { grabbable: false, knockback: 0.12, sunDamage: 2.5, boss: true },
-  loot: () => [AMBER, AMBER, CRYSTAL, CRYSTAL, CRYSTAL, FRUIT, FRUIT],
-  update(foe, ctx, dt) {
+export const spit = {
+  key: 'spit',
+  name: 'Cuspe-Seiva',
+  health: 5,
+  size: 1.1,
+  contactDamage: 1,
+  rareLoot: SPRING,
+  act(foe, view, dt, game) {
     /* … */
   },
 };
 ```
 
-Traits replace every `ft==='golem'` check. The matching model lives in `render/models/foes/`, so the simulation stays free of WebGL.
+Optional fields such as `isBoss` and `knockback` replace every `ft==='golem'` check. The matching model lives in `render/models/foes/`, so the simulation stays free of WebGL.
 
 **One table per block.** Each entry holds name, colour, hardness, tool, required tier, solidity, opacity, light level and gravity class. The lookup arrays are derived from it.
 
-**Narrow dependencies.** Constructors receive only what they use, such as `getBlock` and `isSolid`. There is no global `game` object passed everywhere, because that would only rename the current problem.
+**Visible dependencies.** `create-game.js` builds the parts in order, and each constructor names what it takes from the game. No module reaches for a global.
 
 **Plain code in hot paths.** `stepField`, `meshChunk`, `spread`, `getB` and `movePt` keep typed arrays and direct calls: no events, allocations or per-block objects.
 

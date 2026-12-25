@@ -3,8 +3,8 @@ import { FRUIT } from '../content/items.js';
 import { POINT } from './limbs.js';
 import { placeAtSpawn } from './spawn.js';
 
-export const FULL_HEALTH = 20;
-export const FULL_AIR = 12;
+const FULL_HEALTH = 20;
+const FULL_AIR = 12;
 const FRUIT_HEALING = 5;
 /** Segundos entre um ponto de vida e outro que voltam sozinhos. */
 const HEAL_SECONDS = 5;

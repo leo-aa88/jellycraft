@@ -34,6 +34,18 @@ Baixe o projeto, abra o arquivo `index.html` no navegador e clique em **Jogar**.
 
 O mundo é salvo sozinho no navegador. Limpar os dados do navegador apaga o mundo.
 
+## Para mexer no código
+
+O código fica em `src/`, e o `index.html` da raiz é gerado a partir dele. Com o Node instalado:
+
+```bash
+npm ci
+npm run build
+npm test
+```
+
+O [AGENTS.md](AGENTS.md) explica como tudo está organizado.
+
 ## Licença
 
 [MIT](LICENSE)

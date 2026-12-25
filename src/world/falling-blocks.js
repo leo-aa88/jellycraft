@@ -1,9 +1,12 @@
 /** Blocos sem apoio: decide quais caem, faz cair e pousar. */
 import { BEDROCK, GROUND, LEAF, LOG, SOLID, WATER } from '../content/blocks.js';
 import { GRAVITY } from '../physics/constants.js';
-import { GRAVITY_OFF, GRAVITY_SPANS } from '../save/options.js';
 import { SIDES, WORLD_HEIGHT } from './coords.js';
 import { CROWN_REACH, isInsideCrown } from './terrain.js';
+
+/** Valores da opção "Queda dos blocos"; o normal (1) é cair sempre que falta o bloco de baixo. */
+export const GRAVITY_OFF = 0;
+export const GRAVITY_SPANS = 2; // aguenta vão de até 3 blocos para o lado
 
 /** Espera entre um bloco mudar e os vizinhos conferirem o próprio apoio. */
 const CHECK_DELAY = 0.09;

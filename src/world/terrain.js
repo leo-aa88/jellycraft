@@ -19,8 +19,8 @@ import { blockIndex, CHUNK_SIZE, SEA_LEVEL, WORLD_HEIGHT } from './coords.js';
 
 /** Tipos de região. */
 export const TEMPERATE = 0;
-export const COLD = 1;
-export const DESERT = 2;
+const COLD = 1;
+const DESERT = 2;
 
 /** Maior distância entre uma folha e o centro da copa. */
 export const CROWN_REACH = 3;

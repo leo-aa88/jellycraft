@@ -8,12 +8,12 @@ const MARGIN = 1;
 export function isChunkVisible(planes, chunk) {
   const startX = chunk.cx * CHUNK_SIZE;
   const startZ = chunk.cz * CHUNK_SIZE;
-  for (const [a, b, c, d] of planes) {
+  for (const plane of planes) {
     // basta testar o canto mais para dentro de cada lado
-    const x = a > 0 ? startX + CHUNK_SIZE + MARGIN : startX - MARGIN;
-    const y = b > 0 ? WORLD_HEIGHT : 0;
-    const z = c > 0 ? startZ + CHUNK_SIZE + MARGIN : startZ - MARGIN;
-    if (a * x + b * y + c * z + d < 0) return false;
+    const x = plane[0] > 0 ? startX + CHUNK_SIZE + MARGIN : startX - MARGIN;
+    const y = plane[1] > 0 ? WORLD_HEIGHT : 0;
+    const z = plane[2] > 0 ? startZ + CHUNK_SIZE + MARGIN : startZ - MARGIN;
+    if (plane[0] * x + plane[1] * y + plane[2] * z + plane[3] < 0) return false;
   }
   return true;
 }

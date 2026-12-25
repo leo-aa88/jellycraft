@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AIR, BASALT, CLAY, LEAF, LOG, SAND } from '../../../src/content/blocks.js';
-import { GRAVITY_OFF, GRAVITY_SPANS } from '../../../src/save/options.js';
+import { GRAVITY_OFF, GRAVITY_SPANS } from '../../../src/world/falling-blocks.js';
 import { loadOriginal, plain } from '../../support/original-game.js';
 import { createRandom } from '../../support/random.js';
 import { createSimulation, recordEvents, seedOf } from '../../support/simulation.js';

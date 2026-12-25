@@ -18,7 +18,7 @@ const AWAKE_SECONDS = 6;
 const FAR_AWAY = -1e6;
 
 /** Soma em `out` o balanço que o mundo tem mesmo parado. */
-export function addIdleWobble(x, y, z, softness, time, out) {
+function addIdleWobble(x, y, z, softness, time, out) {
   const size = WOBBLE.strength * softness;
   const { x: a, y: b, z: c } = WOBBLE;
   out[0] += size * Math.sin(time * a.speed + y * a.first + z * a.second);
