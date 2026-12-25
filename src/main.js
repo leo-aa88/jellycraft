@@ -1,3 +1,17 @@
+import { GameClock } from './core/game-clock.js';
+import { Events } from './core/events.js';
+import { InputState } from './input/input-state.js';
+import { CraftingGrid, ingredientsOf } from './inventory/crafting-grid.js';
+import { Inventory } from './inventory/inventory.js';
+import { JellyField } from './physics/jelly-field.js';
+import { PointCollision } from './physics/point-collision.js';
+import { DayCycle } from './progress/day-cycle.js';
+import { GoalTracker } from './progress/goals.js';
+import { Options } from './save/options.js';
+import { readStored, writeStored } from './save/storage.js';
+import { SEA_LEVEL, WORLD_HEIGHT } from './world/coords.js';
+import { isInsideCrown } from './world/terrain.js';
+import { World } from './world/world.js';
 import { Music } from './audio/music.js';
 import { createSoundEffects } from './audio/sound-effects.js';
 import { Synth } from './audio/synth.js';
@@ -11,7 +25,6 @@ import {
   MOSS,
   CLAY,
   BASALT,
-  SAND,
   LOG,
   LEAF,
   SPRING,
@@ -25,13 +38,12 @@ import {
   FROST,
   WORKBENCH,
 } from './content/blocks.js';
-import { GOALS } from './content/goals.js';
 import { FRUIT, isBlock, ITEM_COLORS, ITEMS, ROD } from './content/items.js';
 import { RECIPES } from './content/recipes.js';
 import { isTool, maxUses, pickaxeNameForTier } from './content/tools.js';
 import { hexToLinear, mixColor } from './core/color.js';
 import { multiplyMatrices, perspectiveMatrix, viewMatrix, viewPlanes } from './core/mat4.js';
-import { clamp, lerp, positiveModulo, random, smoothstep } from './core/math.js';
+import { clamp, lerp, random, smoothstep } from './core/math.js';
 import { multiplyRotations, normalizeRotation, rotate } from './core/quat.js';
 import { cross, dot, normalize, subtract } from './core/vec3.js';
 import { FIELD_SIZE, GRAVITY } from './physics/constants.js';
@@ -47,6 +59,72 @@ import { itemIcon } from './ui/icons.js';
 const synth = new Synth();
 const sfx = createSoundEffects(synth);
 const music = new Music(synth);
+
+const WORLD_KEY = 'jellycraft.world';
+let save = readStored(WORLD_KEY);
+let saveDirty = false;
+const events = new Events();
+const clock = new GameClock();
+const options = new Options();
+const world = new World(save ? save.seed : (Math.random() * 1e9) | 0, events);
+const field = new JellyField(world, options, clock);
+const collision = new PointCollision(world, field);
+const inventory = new Inventory(options, events);
+const craftingGrid = new CraftingGrid(inventory, options, events);
+const dayCycle = new DayCycle();
+const goals = new GoalTracker(inventory, craftingGrid, dayCycle, events);
+const input = new InputState();
+const poke = (x, y, z, fx, fy, fz, burst, radius) =>
+  field.push([x, y, z], [fx, fy, fz], radius, burst);
+
+events.on('trunk:lost', ({ x, z, delay }) => treeQ.push([x, z, delay]));
+// a ordem destas reações faz parte do jogo: malha, gelatina, água, gravidade
+events.on('block:changed', ({ x, z }) => markForMeshing(x, z));
+events.on('block:changed', ({ x, y, z }) => field.refreshBlock(x, y, z));
+events.on('block:changed', startFlow);
+events.on('block:changed', ({ x, y, z }) => wake(x, y, z));
+events.on('progress:changed', () => (saveDirty = true));
+events.on('inventory:changed', drawHud);
+events.on('tool:broken', ({ id }) => {
+  toast(ITEMS[id].name + ' quebrou!');
+  sfx.pop();
+});
+events.on('grid:item-added', sfx.putInGrid);
+events.on('item:crafted', () => {
+  sfx.craft();
+  goals.update();
+});
+events.on('night:survived', () => toast('Amanheceu! As criaturas da noite derretem no sol.'));
+events.on('goal:reached', sfx.craft);
+
+/** Marca para refazer a malha deste pedaço e dos vizinhos; nas bordas, sem esperar. */
+function markForMeshing(x, z) {
+  for (let dz = -1; dz <= 1; dz++)
+    for (let dx = -1; dx <= 1; dx++) {
+      const n = world.findChunk((x >> 4) + dx, (z >> 4) + dz);
+      if (!n) continue;
+      n.needsMesh = true;
+      const lx = x & 15,
+        lz = z & 15;
+      if ((!dx || (dx < 0 ? lx < 1 : lx > 14)) && (!dz || (dz < 0 ? lz < 1 : lz > 14)))
+        n.meshNow = true;
+    }
+}
+/** Se tiraram um bloco ao lado da água, ela escorre para lá. */
+function startFlow({ x, y, z, id }) {
+  if (id !== 0) return;
+  for (const [a, b, d] of [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+    [0, 1, 0],
+  ])
+    if (world.getBlock(x + a, y + b, z + d) === WATER) {
+      flow.push([x, y, z, 0.12]);
+      break;
+    }
+}
 /* ============================ JELLY CRAFT ============================
    Tudo em um arquivo, sem bibliotecas. WebGL2 + física de corpo mole:
    - o terreno é uma malha de massas e molas (campo de deslocamento 3D)
@@ -57,262 +135,25 @@ const $ = (id) => document.getElementById(id);
 
 /* ---------- blocos ---------- */
 
-// nível mínimo da picareta para o bloco cair
-const HOT = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-
 /* ---------- opções e salvamento ---------- */
-const store = {
-  get(k) {
-    try {
-      return JSON.parse(localStorage.getItem(k));
-    } catch (e) {
-      return null;
-    }
-  },
-  set(k, v) {
-    try {
-      localStorage.setItem(k, JSON.stringify(v));
-    } catch (e) {}
-  },
-};
-const opt = Object.assign(
-  { wob: 1, rd: 5, sens: 1, vol: 0.6, sh: true, inf: false, px: true, grav: 1 },
-  store.get('jellycraft.opt'),
-);
-let save = store.get('jellycraft.world');
-let seed = save ? save.seed : (Math.random() * 1e9) | 0;
-let edits = new Map(); // chave do chunk -> Map(indice -> bloco)
-const newInv = () => {
-  const v = new Array(48).fill(0);
-  v[FRUIT] = 2;
-  return v;
-};
-function give(id, n = 1) {
-  inv[id] += n;
-  if (isTool(id) && !dur[id]) dur[id] = maxUses(id);
-  if (!HOT.includes(id)) {
-    const e = HOT.indexOf(0);
-    if (e >= 0) HOT[e] = id;
-  }
-  saveDirty = true;
-}
-let inv = newInv(),
-  dur = {},
-  goal = 0;
 
 /* ---------- ruído ---------- */
-function h2(x, z, s = 0) {
-  let h =
-    Math.imul(x | 0, 374761393) ^
-    Math.imul(z | 0, 668265263) ^
-    Math.imul((seed + s) | 0, 1274126177);
-  h = Math.imul(h ^ (h >>> 13), 1103515245);
-  h ^= h >>> 16;
-  return (h >>> 0) / 4294967296;
-}
-function h3(x, y, z, s = 0) {
-  return h2(x + Math.imul(y, 7919), z - Math.imul(y, 104729), s);
-}
-function n2(x, z, s) {
-  const X = Math.floor(x),
-    Z = Math.floor(z);
-  let u = x - X,
-    v = z - Z;
-  u = u * u * (3 - 2 * u);
-  v = v * v * (3 - 2 * v);
-  return lerp(
-    lerp(h2(X, Z, s), h2(X + 1, Z, s), u),
-    lerp(h2(X, Z + 1, s), h2(X + 1, Z + 1, s), u),
-    v,
-  );
-}
-function n3(x, y, z, s) {
-  const X = Math.floor(x),
-    Y = Math.floor(y),
-    Z = Math.floor(z);
-  let u = x - X,
-    w = y - Y,
-    v = z - Z;
-  u = u * u * (3 - 2 * u);
-  v = v * v * (3 - 2 * v);
-  w = w * w * (3 - 2 * w);
-  const f = (k) =>
-    lerp(
-      lerp(h3(X, Y + k, Z, s), h3(X + 1, Y + k, Z, s), u),
-      lerp(h3(X, Y + k, Z + 1, s), h3(X + 1, Y + k, Z + 1, s), u),
-      v,
-    );
-  return lerp(f(0), f(1), w);
-}
-function terrainH(x, z) {
-  const c = n2(x / 90, z / 90, 1) * 0.65 + n2(x / 38, z / 38, 2) * 0.35,
-    hill = n2(x / 17, z / 17, 3),
-    m = smoothstep(0.56, 0.82, n2(x / 70 + 40, z / 70 - 9, 4));
-  return clamp(Math.floor(4 + c * 27 + hill * 4 + m * (12 + n2(x / 12, z / 12, 5) * 14)), 3, 56);
-}
 
-const biome = (x, z) => {
-  const t = n2(x / 95 + 9, z / 95, 21) * 0.8 + n2(x / 30, z / 30, 22) * 0.2;
-  return t < 0.36 ? 1 : t > 0.66 ? 2 : 0;
-}; // 1 gelado, 2 deserto
+// 1 gelado, 2 deserto
 /* ---------- mundo ---------- */
-const CH = 64,
-  SEA = 18,
-  chunks = new Map();
-const ckey = (cx, cz) => (cx + 32768) * 65536 + (cz + 32768);
-let lastK = -1,
-  lastC = null;
-function chunkAt(cx, cz) {
-  const k = ckey(cx, cz);
-  if (k === lastK) return lastC;
-  let c = chunks.get(k);
-  if (!c) {
-    c = genChunk(cx, cz);
-    chunks.set(k, c);
-  }
-  lastK = k;
-  lastC = c;
-  return c;
-}
-// árvore que nasce nesta coluna (ou null): h chão, th altura do tronco, r raio e cy centro da copa
-function treeAt(wx, wz) {
-  if (h2(wx, wz, 11) > 0.004 + 0.014 * smoothstep(0.5, 0.75, n2(wx / 40, wz / 40, 12))) return null;
-  const h = terrainH(wx, wz);
-  if (h <= SEA + 1 || h > 38 || biome(wx, wz) === 2 || n3(wx / 11, h / 8, wz / 11, 6) > 0.7)
-    return null;
-  const th = 4 + Math.floor(h2(wx, wz, 13) * 4);
-  return { h, th, r: 1.9 + h2(wx, wz, 14) * 0.9, cy: h + th + 1 };
-}
-function genChunk(cx, cz) {
-  const b = new Uint8Array(16 * 16 * CH),
-    ox = cx * 16,
-    oz = cz * 16;
-  for (let z = 0; z < 16; z++)
-    for (let x = 0; x < 16; x++) {
-      const wx = ox + x,
-        wz = oz + z,
-        h = terrainH(wx, wz),
-        bio = biome(wx, wz),
-        beach = h <= SEA + 1 || (bio === 2 && h < 36),
-        peak = h > 40 && bio !== 1;
-      for (let y = 0; y <= Math.max(h, SEA); y++) {
-        let id;
-        if (y === 0) id = BEDROCK;
-        else if (y > h) id = WATER;
-        else if (y === h) id = beach ? SAND : peak ? BASALT : bio === 1 || h > 36 ? FROST : MOSS;
-        else if (y > h - 3) id = beach ? SAND : peak ? BASALT : CLAY;
-        else {
-          id = BASALT;
-          const o = h3(wx >> 1, y >> 1, wz >> 1, 9);
-          if (o < 0.05 && h3(wx, y, wz, 10) > 0.4)
-            id =
-              o < 0.007 && y < 16
-                ? AMBER
-                : o < 0.022 && y < 28
-                  ? CRYSTAL
-                  : o > 0.022
-                    ? BITUMEN
-                    : BASALT;
-        }
-        if (y > 1 && y <= h && (h > SEA + 2 || y < h - 5)) {
-          const v = n3(wx / 11, y / 8, wz / 11, 6);
-          if (v > 0.7 && (y < h - 1 || n2(wx / 24, wz / 24, 8) > 0.6)) id = 0;
-        }
-        b[y * 256 + z * 16 + x] = id;
-      }
-    }
-  for (let z = -3; z < 19; z++)
-    for (let x = -3; x < 19; x++) {
-      // árvores redondinhas
-      const wx = ox + x,
-        wz = oz + z,
-        tr = treeAt(wx, wz);
-      if (!tr) continue;
-      const { h, th, r, cy } = tr;
-      for (let dy = -3; dy <= 3; dy++)
-        for (let dz = -3; dz <= 3; dz++)
-          for (let dx = -3; dx <= 3; dx++) {
-            if (dx * dx + dy * dy * 1.15 + dz * dz > r * r) continue;
-            const X = x + dx,
-              Z = z + dz,
-              Y = cy + dy;
-            if (X < 0 || Z < 0 || X > 15 || Z > 15 || Y >= CH) continue;
-            const i = Y * 256 + Z * 16 + X;
-            if (!b[i]) b[i] = LEAF;
-          }
-      if (x >= 0 && z >= 0 && x < 16 && z < 16)
-        for (let y = 1; y <= th; y++) b[(h + y) * 256 + z * 16 + x] = LOG;
-    }
-  const e = edits.get(cx + ',' + cz);
-  if (e) {
-    for (const [i, v] of e) b[i] = v;
-    for (let z = 0; z < 16; z++)
-      for (let x = 0; x < 16; x++) {
-        const t = treeAt(ox + x, oz + z);
-        if (!t) continue;
-        let on = false;
-        for (let y = 1; y <= t.h + t.th && !on; y++) on = b[y * 256 + z * 16 + x] === LOG;
-        if (!on) treeQ.push([ox + x, oz + z, 1]);
-      }
-  }
-  return { cx, cz, b, light: null, dirty: true, o: null, t: null };
-}
-function getB(x, y, z) {
-  if (y < 0) return BEDROCK;
-  if (y >= CH) return 0;
-  return chunkAt(x >> 4, z >> 4).b[y * 256 + (z & 15) * 16 + (x & 15)];
-}
-const isSolid = (x, y, z) => SOLID[getB(x, y, z)];
-function setB(x, y, z, id) {
-  if (y < 0 || y >= CH) return;
-  const cx = x >> 4,
-    cz = z >> 4,
-    c = chunkAt(cx, cz),
-    i = y * 256 + (z & 15) * 16 + (x & 15);
-  if (c.b[i] === LOG && id !== LOG) treeQ.push([x, z, 0.35]);
-  c.b[i] = id;
-  const k = cx + ',' + cz;
-  let e = edits.get(k);
-  if (!e) edits.set(k, (e = new Map()));
-  e.set(i, id);
-  saveDirty = true;
-  for (let dz = -1; dz <= 1; dz++)
-    for (let dx = -1; dx <= 1; dx++) {
-      const n = chunks.get(ckey(cx + dx, cz + dz));
-      if (!n) continue;
-      n.dirty = true;
-      const lx = x & 15,
-        lz = z & 15;
-      if ((!dx || (dx < 0 ? lx < 1 : lx > 14)) && (!dz || (dz < 0 ? lz < 1 : lz > 14)))
-        n.urgent = true;
-    }
-  for (let a = 0; a < 8; a++) countNode(x + (a & 1), y + ((a >> 1) & 1), z + (a >> 2));
-  if (id === 0)
-    for (const [a, b, d] of [
-      [1, 0, 0],
-      [-1, 0, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-      [0, 1, 0],
-    ])
-      if (getB(x + a, y + b, z + d) === WATER) {
-        flow.push([x, y, z, 0.12]);
-        break;
-      }
-  wake(x, y, z);
-}
+
 /* ---------- gravidade dos blocos ----------
    grav 1: sem bloco embaixo, cai.  2: aguenta até 3 blocos de vão para o lado.  0: desligada */
 const falls = [],
   gq = new Map();
 let quiet = false;
 function qg(x, y, z) {
-  if (y < 1 || y >= CH) return;
+  if (y < 1 || y >= WORLD_HEIGHT) return;
   const k = x + ',' + y + ',' + z;
   if (!gq.has(k)) gq.set(k, [x, y, z, 0.09]);
 }
 function wake(x, y, z) {
-  if (!opt.grav) return;
+  if (!options.blockGravity) return;
   qg(x, y, z);
   qg(x, y + 1, z);
   for (const [a, c] of [
@@ -321,7 +162,7 @@ function wake(x, y, z) {
     [0, 1],
     [0, -1],
   ]) {
-    const n = getB(x + a, y, z + c);
+    const n = world.getBlock(x + a, y, z + c);
     if (SOLID[n] && !GROUND[n]) qg(x + a, y, z + c);
   }
 }
@@ -331,7 +172,7 @@ function held3(x, y, z) {
   for (let d = 0; d <= 3; d++) {
     const n = [];
     for (const [a, c] of f) {
-      if (isSolid(a, y - 1, c)) return true;
+      if (world.isSolid(a, y - 1, c)) return true;
       for (const [i, j] of [
         [1, 0],
         [-1, 0],
@@ -341,7 +182,7 @@ function held3(x, y, z) {
         const X = a + i,
           Z = c + j,
           k = X + ',' + Z;
-        if (!seen.has(k) && isSolid(X, y, Z)) {
+        if (!seen.has(k) && world.isSolid(X, y, Z)) {
           seen.add(k);
           n.push([X, Z]);
         }
@@ -351,40 +192,32 @@ function held3(x, y, z) {
   }
   return false;
 }
-// folha que nasceu com a árvore fica presa na copa; folha colocada pelo jogador segue a regra normal
-const canopy = (x, y, z) => {
-  const e = edits.get((x >> 4) + ',' + (z >> 4));
-  return !e || !e.has(y * 256 + (z & 15) * 16 + (x & 15));
-};
+
 const loose = (x, y, z) => {
-  const id = getB(x, y, z);
+  const id = world.getBlock(x, y, z);
   return (
     SOLID[id] &&
     id !== BEDROCK &&
-    !(id === LEAF && canopy(x, y, z)) &&
-    !isSolid(x, y - 1, z) &&
-    (opt.grav !== 2 || !held3(x, y, z))
+    !(id === LEAF && world.isUntouched(x, y, z)) &&
+    !world.isSolid(x, y - 1, z) &&
+    (options.blockGravity !== 2 || !held3(x, y, z))
   );
 };
 /* quando o último pedaço do tronco some, a copa se solta */
 const treeQ = [];
 function trunkLeft(x, z, t) {
-  for (let y = 1; y <= t.h + t.th; y++) if (getB(x, y, z) === LOG) return true;
+  for (let y = 1; y <= t.h + t.th; y++) if (world.getBlock(x, y, z) === LOG) return true;
   return falls.some((f) => f.x === x && f.z === z && f.ids.includes(LOG));
 }
-const inBall = (t, dx, dy, dz) =>
-  Math.abs(dx) < 4 &&
-  Math.abs(dy) < 4 &&
-  Math.abs(dz) < 4 &&
-  dx * dx + dy * dy * 1.15 + dz * dz <= t.r * t.r;
+
 function dropCanopy(x, z) {
-  const t = treeAt(x, z);
+  const t = world.terrain.treeAt(x, z);
   if (!t || trunkLeft(x, z, t)) return;
   const alive = [];
   for (let a = -6; a <= 6; a++)
     for (let b = -6; b <= 6; b++) {
       if (!a && !b) continue;
-      const o = treeAt(x + a, z + b);
+      const o = world.terrain.treeAt(x + a, z + b);
       if (o && trunkLeft(x + a, z + b, o)) alive.push([a, b, o]);
     }
   for (let dy = -3; dy <= 3; dy++)
@@ -394,26 +227,27 @@ function dropCanopy(x, z) {
           Y = t.cy + dy,
           Z = z + dz;
         if (
-          Y >= CH ||
-          !inBall(t, dx, dy, dz) ||
-          getB(X, Y, Z) !== LEAF ||
-          !canopy(X, Y, Z) ||
-          alive.some(([a, b, o]) => inBall(o, dx - a, Y - o.cy, dz - b))
+          Y >= WORLD_HEIGHT ||
+          !isInsideCrown(t, dx, dy, dz) ||
+          world.getBlock(X, Y, Z) !== LEAF ||
+          !world.isUntouched(X, Y, Z) ||
+          alive.some(([a, b, o]) => isInsideCrown(o, dx - a, Y - o.cy, dz - b))
         )
           continue; // folha dividida com árvore viva fica
-        const k = (X >> 4) + ',' + (Z >> 4);
-        let e = edits.get(k);
-        if (!e) edits.set(k, (e = new Map()));
-        e.set(Y * 256 + (Z & 15) * 16 + (X & 15), LEAF);
-        saveDirty = true; // vira folha solta
-        gq.set(X + ',' + Y + ',' + Z, [X, Y, Z, quiet ? 0 : 0.05 + h2(X, Z, 77) * 0.9]);
+        world.rememberBlock(X, Y, Z, LEAF); // vira folha solta
+        gq.set(X + ',' + Y + ',' + Z, [
+          X,
+          Y,
+          Z,
+          quiet ? 0 : 0.05 + world.noise.at2(X, Z, 77) * 0.9,
+        ]);
       }
 }
 function stepGrav(dt) {
   for (let n = treeQ.length; n--;) {
     const q = treeQ.shift();
     if ((q[2] -= dt) > 0) treeQ.push(q);
-    else if (opt.grav) dropCanopy(q[0], q[1]);
+    else if (options.blockGravity) dropCanopy(q[0], q[1]);
   }
   if (gq.size) {
     const due = [];
@@ -424,24 +258,24 @@ function stepGrav(dt) {
       }
     due.sort((a, b) => a[1] - b[1]);
     for (const [x, y, z] of due) {
-      if (!opt.grav || !loose(x, y, z)) continue;
+      if (!options.blockGravity || !loose(x, y, z)) continue;
       const ids = [];
       let Y = y;
       do {
-        ids.push(getB(x, Y, z));
-        setB(x, Y, z, 0);
+        ids.push(world.getBlock(x, Y, z));
+        world.setBlock(x, Y, z, 0);
         Y++;
-      } while (Y < CH && loose(x, Y, z));
+      } while (Y < WORLD_HEIGHT && loose(x, Y, z));
       falls.push({ x, z, y, v: 0, ids, hit: false });
     }
   }
   for (let k = falls.length - 1; k >= 0; k--) {
     const f = falls[k],
-      wet = getB(f.x, Math.floor(f.y), f.z) === WATER;
+      wet = world.getBlock(f.x, Math.floor(f.y), f.z) === WATER;
     f.v = Math.min(f.v + (wet ? 7 : GRAVITY) * dt, wet ? 4 : 30);
     const ny = f.y - f.v * dt,
       c = Math.floor(ny);
-    if (!isSolid(f.x, c, f.z)) {
+    if (!world.isSolid(f.x, c, f.z)) {
       f.y = ny;
       crush(f);
       continue;
@@ -449,8 +283,8 @@ function stepGrav(dt) {
     falls.splice(k, 1);
     let Y = c + 1;
     for (const id of f.ids) {
-      while (Y < CH && isSolid(f.x, Y, f.z)) Y++;
-      if (Y < CH) setB(f.x, Y++, f.z, id);
+      while (Y < WORLD_HEIGHT && world.isSolid(f.x, Y, f.z)) Y++;
+      if (Y < WORLD_HEIGHT) world.setBlock(f.x, Y++, f.z, id);
     }
     eject(f, c + 1, Y);
     if (quiet) continue;
@@ -464,8 +298,8 @@ function stepGrav(dt) {
       Math.min(f.v * 0.14, 2.5),
       2.6,
     );
-    if (Math.hypot(f.x - P.x, f.z - P.z) < 26 && T - landT > 0.05) {
-      landT = T;
+    if (Math.hypot(f.x - P.x, f.z - P.z) < 26 && clock.time - landT > 0.05) {
+      landT = clock.time;
       sfx.land(clamp(f.v / 16, 0.15, 0.9));
     }
     if (f.v > 5) splat(f.x + 0.5, c + 1.1, f.z + 0.5, ITEM_COLORS[f.ids[0]], 3, 3);
@@ -503,7 +337,7 @@ function sideOut(f, x, y, z, m) {
     [0, 1],
     [0, -1],
   ]) {
-    if (isSolid(f.x + a, Math.floor(y), f.z + c)) continue;
+    if (world.isSolid(f.x + a, Math.floor(y), f.z + c)) continue;
     const X = a ? (a > 0 ? f.x + 1 + m : f.x - m) : x,
       Z = c ? (c > 0 ? f.z + 1 + m : f.z - m) : z,
       d = Math.abs(X - x) + Math.abs(Z - z);
@@ -558,7 +392,7 @@ function settle() {
   for (let n = 0; n < 4000 && (gq.size || falls.length || treeQ.length); n++) stepGrav(0.03);
   quiet = false;
 }
-let saveDirty = false;
+
 const flow = [];
 function stepFlow(dt) {
   for (let n = Math.min(flow.length, 6); n--;) {
@@ -569,8 +403,8 @@ function stepFlow(dt) {
       continue;
     }
     const [x, y, z] = f;
-    if (y > SEA || getB(x, y, z) !== 0 || flow.length > 300) continue;
-    setB(x, y, z, WATER);
+    if (y > SEA_LEVEL || world.getBlock(x, y, z) !== 0 || flow.length > 300) continue;
+    world.setBlock(x, y, z, WATER);
     for (const [a, b, d] of [
       [1, 0, 0],
       [-1, 0, 0],
@@ -578,227 +412,11 @@ function stepFlow(dt) {
       [0, 0, -1],
       [0, -1, 0],
     ])
-      if (getB(x + a, y + b, z + d) === 0) flow.push([x + a, y + b, z + d, 0.15]);
+      if (world.getBlock(x + a, y + b, z + d) === 0) flow.push([x + a, y + b, z + d, 0.15]);
   }
 }
 
 /* ---------- campo de gelatina: massas e molas em cada canto de bloco ---------- */
-const NX = FIELD_SIZE.x,
-  NY = FIELD_SIZE.y,
-  NZ = FIELD_SIZE.z,
-  NN = NX * NY * NZ;
-const D = new Float32Array(NN * 4),
-  V = new Float32Array(NN * 3),
-  CNT = new Uint8Array(NN);
-const base = [0, -1e6, 0];
-let fieldAwake = 0;
-
-const nidx = (x, y, z) =>
-  (positiveModulo(y, NY) * NZ + positiveModulo(z, NZ)) * NX + positiveModulo(x, NX);
-const inWin = (x, y, z) =>
-  x >= base[0] &&
-  y >= base[1] &&
-  z >= base[2] &&
-  x < base[0] + NX &&
-  y < base[1] + NY &&
-  z < base[2] + NZ;
-function countNode(x, y, z) {
-  if (!inWin(x, y, z)) return;
-  let c = 0;
-  for (let a = 0; a < 8; a++) if (getB(x - (a & 1), y - ((a >> 1) & 1), z - (a >> 2))) c++;
-  const i = nidx(x, y, z);
-  CNT[i] = c;
-  if (!c) {
-    D[i * 4] = D[i * 4 + 1] = D[i * 4 + 2] = 0;
-    V[i * 3] = V[i * 3 + 1] = V[i * 3 + 2] = 0;
-  }
-}
-function resetNode(x, y, z) {
-  const i = nidx(x, y, z);
-  D[i * 4] = D[i * 4 + 1] = D[i * 4 + 2] = V[i * 3] = V[i * 3 + 1] = V[i * 3 + 2] = 0;
-  countNode(x, y, z);
-}
-function moveField(px, py, pz) {
-  const w = [Math.floor(px) - NX / 2, Math.floor(py) - NY / 2, Math.floor(pz) - NZ / 2],
-    S = [NX, NY, NZ];
-  if (Math.abs(w[0] - base[0]) + Math.abs(w[1] - base[1]) + Math.abs(w[2] - base[2]) > 14) {
-    base[0] = w[0];
-    base[1] = w[1];
-    base[2] = w[2];
-    for (let y = 0; y < NY; y++)
-      for (let z = 0; z < NZ; z++)
-        for (let x = 0; x < NX; x++) resetNode(base[0] + x, base[1] + y, base[2] + z);
-    return;
-  }
-  for (let a = 0; a < 3; a++) {
-    let g = 3;
-    while (Math.abs(w[a] - base[a]) > 2 && g--) {
-      const s = Math.sign(w[a] - base[a]);
-      base[a] += s;
-      const e = s > 0 ? base[a] + S[a] - 1 : base[a],
-        u = (a + 1) % 3,
-        v = (a + 2) % 3,
-        p = [0, 0, 0];
-      p[a] = e;
-      for (let i = 0; i < S[u]; i++)
-        for (let j = 0; j < S[v]; j++) {
-          p[u] = base[u] + i;
-          p[v] = base[v] + j;
-          resetNode(p[0], p[1], p[2]);
-        }
-    }
-  }
-}
-const KN = 165;
-function stepField(dt) {
-  if (fieldAwake <= 0) return;
-  fieldAwake -= dt;
-  const damp = Math.exp(-2.3 * dt),
-    x0 = base[0],
-    bx = new Int32Array(NX);
-  for (let i = 0; i < NX; i++) bx[i] = positiveModulo(x0 + i, NX);
-  const kn = KN * dt;
-  for (let y = 1; y < NY - 1; y++) {
-    const Y = positiveModulo(base[1] + y, NY) * NZ * NX,
-      Yp = positiveModulo(base[1] + y + 1, NY) * NZ * NX,
-      Ym = positiveModulo(base[1] + y - 1, NY) * NZ * NX;
-    for (let z = 1; z < NZ - 1; z++) {
-      const Z = positiveModulo(base[2] + z, NZ) * NX,
-        Zp = positiveModulo(base[2] + z + 1, NZ) * NX,
-        Zm = positiveModulo(base[2] + z - 1, NZ) * NX;
-      for (let x = 1; x < NX - 1; x++) {
-        const X = bx[x],
-          i = Y + Z + X,
-          c = CNT[i];
-        if (!c) continue;
-        const p = i * 4,
-          dx = D[p],
-          dy = D[p + 1],
-          dz = D[p + 2],
-          k = (26 + c * 12) * dt;
-        let ax = 0,
-          ay = 0,
-          az = 0,
-          j;
-        if (CNT[(j = Y + Z + bx[x + 1])]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        if (CNT[(j = Y + Z + bx[x - 1])]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        if (CNT[(j = Y + Zp + X)]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        if (CNT[(j = Y + Zm + X)]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        if (CNT[(j = Yp + Z + X)]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        if (CNT[(j = Ym + Z + X)]) {
-          j *= 4;
-          ax += D[j] - dx;
-          ay += D[j + 1] - dy;
-          az += D[j + 2] - dz;
-        }
-        const q = i * 3;
-        V[q] = (V[q] + ax * kn - dx * k) * damp;
-        V[q + 1] = (V[q + 1] + ay * kn - dy * k) * damp;
-        V[q + 2] = (V[q + 2] + az * kn - dz * k) * damp;
-      }
-    }
-  }
-  for (let i = 0, p = 0, q = 0; i < NN; i++, p += 4, q += 3) {
-    if (!CNT[i]) continue;
-    for (let a = 0; a < 3; a++) {
-      let d = D[p + a] + V[q + a] * dt;
-      if (d > 0.62) {
-        d = 0.62;
-        V[q + a] *= -0.3;
-      } else if (d < -0.62) {
-        d = -0.62;
-        V[q + a] *= -0.3;
-      }
-      D[p + a] = d;
-    }
-  }
-}
-function poke(x, y, z, fx, fy, fz, radial, r) {
-  // empurrão suave na gelatina
-  fieldAwake = 6;
-  const w = opt.wob,
-    r2 = r * r;
-  for (let Y = Math.ceil(y - r); Y <= y + r; Y++)
-    for (let Z = Math.ceil(z - r); Z <= z + r; Z++)
-      for (let X = Math.ceil(x - r); X <= x + r; X++) {
-        if (!inWin(X, Y, Z)) continue;
-        const dx = X - x,
-          dy = Y - y,
-          dz = Z - z,
-          d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 >= r2) continue;
-        const i = nidx(X, Y, Z);
-        if (!CNT[i]) continue;
-        let f = 1 - d2 / r2;
-        f = f * f * w;
-        const l = (radial * f) / (Math.sqrt(d2) + 0.3),
-          q = i * 3;
-        V[q] += fx * f + dx * l;
-        V[q + 1] += fy * f + dy * l;
-        V[q + 2] += fz * f + dz * l;
-      }
-}
-let T = 0;
-function ambient(x, y, z, o) {
-  const a = 0.032 * opt.wob;
-  o[0] += a * Math.sin(T * 1.7 + y * 0.9 + z * 0.5);
-  o[1] += a * Math.sin(T * 1.3 + x * 0.7 + z * 0.6);
-  o[2] += a * Math.sin(T * 1.5 + y * 0.8 + x * 0.5);
-}
-function nodeDisp(X, Y, Z, o) {
-  if (inWin(X, Y, Z)) {
-    const p = nidx(X, Y, Z) * 4;
-    o[0] += D[p];
-    o[1] += D[p + 1];
-    o[2] += D[p + 2];
-  }
-  ambient(X, Y, Z, o);
-}
-function sampleDisp(x, y, z) {
-  const X = Math.floor(x),
-    Y = Math.floor(y),
-    Z = Math.floor(z),
-    u = x - X,
-    v = y - Y,
-    w = z - Z,
-    o = [0, 0, 0],
-    t = [0, 0, 0];
-  for (let a = 0; a < 8; a++) {
-    const f = (a & 1 ? u : 1 - u) * (a & 2 ? v : 1 - v) * (a & 4 ? w : 1 - w);
-    if (f < 1e-4) continue;
-    t[0] = t[1] = t[2] = 0;
-    nodeDisp(X + (a & 1), Y + ((a >> 1) & 1), Z + (a >> 2), t);
-    o[0] += t[0] * f;
-    o[1] += t[1] * f;
-    o[2] += t[2] * f;
-  }
-  return o;
-}
 
 /* ---------- WebGL ---------- */
 const cv = $('gl'),
@@ -841,7 +459,18 @@ const pT = prog(TERRAIN_VERTEX, TERRAIN_FRAGMENT),
 const fTex = gl.createTexture();
 gl.activeTexture(gl.TEXTURE0);
 gl.bindTexture(gl.TEXTURE_3D, fTex);
-gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA16F, NX, NZ, NY, 0, gl.RGBA, gl.FLOAT, null);
+gl.texImage3D(
+  gl.TEXTURE_3D,
+  0,
+  gl.RGBA16F,
+  FIELD_SIZE.x,
+  FIELD_SIZE.z,
+  FIELD_SIZE.y,
+  0,
+  gl.RGBA,
+  gl.FLOAT,
+  null,
+);
 for (const [k, v] of [
   [gl.TEXTURE_MIN_FILTER, gl.NEAREST],
   [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
@@ -954,10 +583,10 @@ gl.bindVertexArray(null);
 
 /* ---------- construção da malha dos chunks ---------- */
 const S = 32,
-  PA = new Uint8Array(S * S * CH),
-  LS = new Uint8Array(S * S * CH),
-  LB = new Uint8Array(S * S * CH),
-  QU = new Int32Array(S * S * CH * 2),
+  PA = new Uint8Array(S * S * WORLD_HEIGHT),
+  LS = new Uint8Array(S * S * WORLD_HEIGHT),
+  LB = new Uint8Array(S * S * WORLD_HEIGHT),
+  QU = new Int32Array(S * S * WORLD_HEIGHT * 2),
   HM = new Int16Array(S * S);
 const bufO = new Uint8Array(MAXQ * 48),
   bufT = new Uint8Array(12000 * 48);
@@ -1010,7 +639,7 @@ function spread(L, qn) {
       L[i - S * S] = l;
       QU[qn++] = i - S * S;
     }
-    if (y < CH - 1 && !OPAQUE[PA[i + S * S]] && L[i + S * S] < l) {
+    if (y < WORLD_HEIGHT - 1 && !OPAQUE[PA[i + S * S]] && L[i + S * S] < l) {
       L[i + S * S] = l;
       QU[qn++] = i + S * S;
     }
@@ -1020,12 +649,12 @@ function spread(L, qn) {
 function meshChunk(c) {
   for (let dz = -1; dz <= 1; dz++)
     for (let dx = -1; dx <= 1; dx++) {
-      const s = chunkAt(c.cx + dx, c.cz + dz).b;
+      const s = world.chunkAt(c.cx + dx, c.cz + dz).blocks;
       const x0 = dx < 0 ? 8 : 0,
         x1 = dx > 0 ? 8 : 16,
         z0 = dz < 0 ? 8 : 0,
         z1 = dz > 0 ? 8 : 16;
-      for (let y = 0; y < CH; y++)
+      for (let y = 0; y < WORLD_HEIGHT; y++)
         for (let z = z0; z < z1; z++) {
           let i = y * S * S + (z + dz * 16 + 8) * S + x0 + dx * 16 + 8,
             j = y * 256 + z * 16 + x0;
@@ -1036,7 +665,7 @@ function meshChunk(c) {
   LB.fill(0);
   let qn = 0;
   for (let i = 0; i < S * S; i++) {
-    let y = CH - 1;
+    let y = WORLD_HEIGHT - 1;
     while (y >= 0 && !OPAQUE[PA[y * S * S + i]]) {
       LS[y * S * S + i] = 8;
       y--;
@@ -1057,10 +686,10 @@ function meshChunk(c) {
       QU[qn++] = i;
     }
   if (qn) spread(LB, qn);
-  const lt = c.light || (c.light = new Uint8Array(256 * CH));
+  const lt = c.light || (c.light = new Uint8Array(256 * WORLD_HEIGHT));
   let no = 0,
     nt = 0;
-  for (let y = 0; y < CH; y++)
+  for (let y = 0; y < WORLD_HEIGHT; y++)
     for (let z = 0; z < 16; z++)
       for (let x = 0; x < 16; x++) {
         const i = y * S * S + (z + 8) * S + x + 8,
@@ -1071,7 +700,7 @@ function meshChunk(c) {
         for (let f = 0; f < 6; f++) {
           const d = f >> 1,
             sg = f & 1 ? -1 : 1;
-          if (d === 1 && (sg < 0 ? y === 0 : y === CH - 1)) continue;
+          if (d === 1 && (sg < 0 ? y === 0 : y === WORLD_HEIGHT - 1)) continue;
           const N = i + ADX[d] * sg,
             nb = PA[N];
           if (OPAQUE[nb] || nb === id) continue;
@@ -1149,27 +778,18 @@ function meshChunk(c) {
           else no++;
         }
       }
-  c.o = upload(c.o, bufO, no);
-  c.t = upload(c.t, bufT, nt);
-  c.dirty = c.urgent = false;
+  c.opaqueMesh = upload(c.opaqueMesh, bufO, no);
+  c.clearMesh = upload(c.clearMesh, bufT, nt);
+  c.needsMesh = c.meshNow = false;
 }
-function lightAt(x, y, z) {
-  const X = Math.floor(x),
-    Y = clamp(Math.floor(y), 0, CH - 1),
-    Z = Math.floor(z),
-    c = chunks.get(ckey(X >> 4, Z >> 4));
-  if (!c || !c.light) return [1, 0];
-  if (y >= CH) return [1, 0];
-  const l = c.light[Y * 256 + (Z & 15) * 16 + (X & 15)];
-  return [(l >> 4) / 8, (l & 15) / 9];
-}
+
 let ring = [],
   ringRd = 0;
 function updateChunks(px, pz, budget) {
-  if (ringRd !== opt.rd) {
-    ringRd = opt.rd;
+  if (ringRd !== options.viewDistance) {
+    ringRd = options.viewDistance;
     ring = [];
-    const r = opt.rd;
+    const r = options.viewDistance;
     for (let z = -r; z <= r; z++)
       for (let x = -r; x <= r; x++) if (x * x + z * z <= (r + 0.5) * (r + 0.5)) ring.push([x, z]);
     ring.sort((a, b) => a[0] ** 2 + a[1] ** 2 - b[0] ** 2 - b[1] ** 2);
@@ -1178,19 +798,18 @@ function updateChunks(px, pz, budget) {
     cz = Math.floor(pz) >> 4,
     t0 = performance.now();
   let left = 0;
-  for (const c of chunks.values()) if (c.urgent && c.light) meshChunk(c);
+  for (const c of world.chunks.values()) if (c.meshNow && c.light) meshChunk(c);
   for (const [x, z] of ring) {
-    const c = chunks.get(ckey(cx + x, cz + z));
-    if (c && !c.dirty) continue;
-    if (performance.now() - t0 < budget) meshChunk(chunkAt(cx + x, cz + z));
+    const c = world.findChunk(cx + x, cz + z);
+    if (c && !c.needsMesh) continue;
+    if (performance.now() - t0 < budget) meshChunk(world.chunkAt(cx + x, cz + z));
     else left++;
   }
-  for (const [k, c] of chunks)
-    if (Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) > opt.rd + 3) {
-      upload(c.o, null, 0);
-      upload(c.t, null, 0);
-      chunks.delete(k);
-      lastK = -1;
+  for (const c of world.chunks.values())
+    if (Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) > options.viewDistance + 3) {
+      upload(c.opaqueMesh, null, 0);
+      upload(c.clearMesh, null, 0);
+      world.unloadChunk(c);
     }
   return left;
 }
@@ -1199,47 +818,6 @@ function updateChunks(px, pz, budget) {
 
 /* ---------- física de pontos e corpos moles ---------- */
 
-const inWater = (x, y, z) => getB(Math.floor(x), Math.floor(y), Math.floor(z)) === WATER;
-// move um ponto respeitando os blocos; devolve máscara dos eixos que bateram
-function movePt(X, U, i, dt, r, rest, fric) {
-  let hit = 0;
-  if (isSolid(Math.floor(X[i]), Math.floor(X[i + 1]), Math.floor(X[i + 2]))) {
-    X[i + 1] += Math.min(0.12, 8 * dt);
-    U[i + 1] = Math.max(U[i + 1], 1);
-    return 2;
-  }
-  for (let k = 0; k < 3; k++) {
-    const a = k === 0 ? 1 : k === 1 ? 0 : 2;
-    let d = clamp(U[i + a] * dt, -0.8, 0.8);
-    if (!d) continue;
-    const s = d > 0 ? 1 : -1,
-      n = X[i + a] + d,
-      e = Math.floor(n + s * r);
-    const c = [Math.floor(X[i]), Math.floor(X[i + 1]), Math.floor(X[i + 2])];
-    c[a] = e;
-    if (isSolid(c[0], c[1], c[2])) {
-      const lim = s > 0 ? e - r - 0.001 : e + 1 + r + 0.001;
-      X[i + a] =
-        s > 0
-          ? Math.min(X[i + a], Math.max(lim, X[i + a] - 0.05))
-          : Math.max(X[i + a], Math.min(lim, X[i + a] + 0.05));
-      const sp = Math.abs(U[i + a]);
-      U[i + a] = sp > 1.2 ? -U[i + a] * rest : 0;
-      const f = Math.exp(-fric * dt);
-      for (let b = 0; b < 3; b++) if (b !== a) U[i + b] *= f;
-      hit |= 1 << a;
-      if (sp > 4) impact(c, a, s, sp);
-    } else X[i + a] = n;
-  }
-  return hit;
-}
-let impacts = 0;
-function impact(c, a, s, sp) {
-  if (impacts++ > 14) return;
-  const f = [0, 0, 0];
-  f[a] = s * Math.min(sp * 0.22, 3);
-  poke(c[0] + 0.5, c[1] + 0.5, c[2] + 0.5, f[0], f[1], f[2], 0, 1.7);
-}
 const bodies = [];
 class Body {
   constructor(kind, x, y, z, size, id, taper = 0) {
@@ -1328,9 +906,9 @@ class Body {
         k = 1 - Math.exp(-7 * dt);
       this.rot = normalizeRotation(this.rot.map((v, i) => lerp(v, t[i] * sg, k)));
     }
-    const st = (300 / Math.pow(opt.wob, 0.6)) * dt,
+    const st = (300 / Math.pow(options.softness, 0.6)) * dt,
       dm = 1 - Math.exp(-3.2 * dt),
-      wet = inWater(c[0], c[1], c[2]);
+      wet = world.isWaterAt(c[0], c[1], c[2]);
     let hit = 0;
     for (let i = 0; i < 24; i += 3) {
       const g = rotate(this.rot, Q[i], Q[i + 1], Q[i + 2]);
@@ -1346,13 +924,13 @@ class Body {
         U[i + 2] *= f;
       }
       for (let a = 0; a < 3; a++) U[i + a] = clamp(U[i + a], -38, 38);
-      hit |= movePt(X, U, i, dt, 0.02, this.kind === 'mob' ? 0.15 : 0.4, 5);
+      hit |= collision.movePoint(X, U, i, dt, 0.02, this.kind === 'mob' ? 0.15 : 0.4, 5);
     }
     if (hit & 2) {
       if (this.ground <= 0 && vc[1] < -5 && near(c, 22)) sfx.softLand();
       this.ground = 0.12;
     } else this.ground -= dt;
-    const o = this.ground > 0 ? sampleDisp(c[0], c[1] - this.size * 0.5, c[2]) : [0, 0, 0];
+    const o = this.ground > 0 ? field.offsetAt(c[0], c[1] - this.size * 0.5, c[2]) : [0, 0, 0];
     for (let a = 0; a < 3; a++) this.off[a] += (o[a] - this.off[a]) * Math.min(1, 18 * dt);
     if (this.ground > 0 && near(c, 18))
       poke(c[0], c[1] - this.size * 0.5, c[2], 0, -7 * this.size * dt, 0, 0, 1.3);
@@ -1385,7 +963,7 @@ function mobAI(b, dt) {
   const ax = Math.floor(b.c[0] + f[0] * 1.6),
     az = Math.floor(b.c[2] + f[2] * 1.6),
     ay = Math.floor(b.c[1]);
-  if (getB(ax, ay - 1, az) === WATER || getB(ax, ay - 2, az) === WATER) {
+  if (world.getBlock(ax, ay - 1, az) === WATER || world.getBlock(ax, ay - 2, az) === WATER) {
     b.head += 2.4;
     return;
   }
@@ -1405,9 +983,9 @@ function spawnMobs() {
     r = random(12, 34),
     x = Math.floor(P.x + Math.cos(a) * r),
     z = Math.floor(P.z + Math.sin(a) * r);
-  let y = CH - 2;
-  while (y > 1 && !getB(x, y, z)) y--;
-  if (getB(x, y, z) !== MOSS && getB(x, y, z) !== FROST) return;
+  let y = WORLD_HEIGHT - 2;
+  while (y > 1 && !world.getBlock(x, y, z)) y--;
+  if (world.getBlock(x, y, z) !== MOSS && world.getBlock(x, y, z) !== FROST) return;
   const s = random(0.75, 1.25),
     b = new Body('mob', x + 0.5, y + 1.05 + s / 2, z + 0.5, s, 0, 0.24);
   b.col = MOBC[random(6) | 0];
@@ -1454,8 +1032,8 @@ function stepBodies(dt) {
       d < (small ? 2.8 : 1.45)
     ) {
       if (d < 1) {
-        give(b.id);
-        hud();
+        inventory.give(b.id);
+        inventory.refresh();
         sfx.collect();
         bodies.splice(k, 1);
         continue;
@@ -1519,7 +1097,7 @@ function stepBodies(dt) {
       continue;
     }
     p.V[1] -= GRAVITY * dt;
-    movePt(p.X, p.V, 0, dt, p.s * 0.4, 0.35, 8);
+    collision.movePoint(p.X, p.V, 0, dt, p.s * 0.4, 0.35, 8);
   }
 }
 function explode(x, y, z) {
@@ -1536,9 +1114,9 @@ function explode(x, y, z) {
           dz = Z + 0.5 - z,
           d = Math.hypot(dx, dy, dz);
         if (d > R + random(-0.4, 0.3)) continue;
-        const id = getB(X, Y, Z);
+        const id = world.getBlock(X, Y, Z);
         if (!id || id === BEDROCK || id === WATER) continue;
-        setB(X, Y, Z, 0);
+        world.setBlock(X, Y, Z, 0);
         if (id === BARREL) {
           const b = new Body('block', X + 0.5, Y + 0.5, Z + 0.5, 0.9, BARREL);
           b.fuse = random(0.25, 0.7);
@@ -1680,13 +1258,17 @@ function collides(x, y, z) {
   for (let Y = Math.floor(y); Y <= Math.floor(y + PH); Y++)
     for (let Z = Math.floor(z - PW); Z <= Math.floor(z + PW); Z++)
       for (let X = Math.floor(x - PW); X <= Math.floor(x + PW); X++)
-        if (isSolid(X, Y, Z)) return true;
+        if (world.isSolid(X, Y, Z)) return true;
   return false;
 }
-const keys = {};
+
 function stepPlayer(dt) {
-  const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0),
-    s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0),
+  const f =
+      (input.keys.KeyW || input.keys.ArrowUp ? 1 : 0) -
+      (input.keys.KeyS || input.keys.ArrowDown ? 1 : 0),
+    s =
+      (input.keys.KeyD || input.keys.ArrowRight ? 1 : 0) -
+      (input.keys.KeyA || input.keys.ArrowLeft ? 1 : 0),
     l = Math.hypot(f, s) || 1;
   const sn = Math.sin(P.yaw),
     cs = Math.cos(P.yaw),
@@ -1696,18 +1278,18 @@ function stepPlayer(dt) {
     stepRag(dt, mx, mz);
     return;
   }
-  P.wet = inWater(P.x, P.y + 0.7, P.z);
-  P.low += ((keys.KeyC && !P.fly ? 1 : 0) - P.low) * Math.min(1, 12 * dt);
-  const crouch = !!keys.KeyC && !P.fly;
-  if (!opt.inf) P.fly = false;
+  P.wet = world.isWaterAt(P.x, P.y + 0.7, P.z);
+  P.low += ((input.keys.KeyC && !P.fly ? 1 : 0) - P.low) * Math.min(1, 12 * dt);
+  const crouch = !!input.keys.KeyC && !P.fly;
+  if (!options.freeMode) P.fly = false;
   const sp =
       (P.fly
-        ? keys.ShiftLeft
+        ? input.keys.ShiftLeft
           ? 17
           : 10
         : crouch
           ? 2
-          : keys.ShiftLeft || keys.ShiftRight
+          : input.keys.ShiftLeft || input.keys.ShiftRight
             ? 7.4
             : 4.7) *
       (P.wet ? 0.6 : 1) *
@@ -1716,14 +1298,15 @@ function stepPlayer(dt) {
   P.vx += (mx * sp - P.vx) * ac * (P.ground || P.wet || f || s ? 1 : 0.25);
   P.vz += (mz * sp - P.vz) * ac * (P.ground || P.wet || f || s ? 1 : 0.25);
   if (P.fly)
-    P.vy += (((keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0)) * 9 - P.vy) * Math.min(1, 9 * dt);
+    P.vy +=
+      (((input.keys.Space ? 1 : 0) - (input.keys.KeyC ? 1 : 0)) * 9 - P.vy) * Math.min(1, 9 * dt);
   else if (P.wet) {
     P.vy -= 6 * dt;
     P.vy *= Math.exp(-2.4 * dt);
-    if (keys.Space) P.vy += (collides(P.x + mx * 0.35, P.y, P.z + mz * 0.35) ? 42 : 19) * dt;
+    if (input.keys.Space) P.vy += (collides(P.x + mx * 0.35, P.y, P.z + mz * 0.35) ? 42 : 19) * dt;
   } else P.vy -= GRAVITY * dt;
   P.vy = clamp(P.vy, -42, 30);
-  if (keys.Space && P.ground && !P.wet && !P.fly) {
+  if (input.keys.Space && P.ground && !P.wet && !P.fly) {
     P.vy = 8.3;
     P.ground = false;
     poke(P.x, P.y, P.z, 0, -3.2, 0, 1, 2.2);
@@ -1757,7 +1340,7 @@ function stepPlayer(dt) {
       if (vy < 0) {
         P.ground = true;
         P.fly = false;
-        const id = getB(Math.floor(P.x), Math.floor(P.y - 0.5), Math.floor(P.z));
+        const id = world.getBlock(Math.floor(P.x), Math.floor(P.y - 0.5), Math.floor(P.z));
         land(-vy, id, was);
       } else P.vy = 0;
       if (vy > 0) poke(P.x, P.y + PH, P.z, 0, vy * 0.3, 0, 0, 1.6);
@@ -1787,22 +1370,20 @@ function stepPlayer(dt) {
     const X = Math.round(P.x),
       Y = Math.round(P.y),
       Z = Math.round(P.z);
-    if (inWin(X, Y, Z)) {
-      const u = V[nidx(X, Y, Z) * 3 + 1];
-      if (u > 5.5) {
-        P.vy = Math.min(u * 0.9, 12);
-        P.ground = false;
-      }
+    const u = field.risingSpeedAt(X, Y, Z);
+    if (u > 5.5) {
+      P.vy = Math.min(u * 0.9, 12);
+      P.ground = false;
     }
   }
-  const o = P.ground ? sampleDisp(P.x, P.y, P.z) : [0, 0, 0],
+  const o = P.ground ? field.offsetAt(P.x, P.y, P.z) : [0, 0, 0],
     k = 1 - Math.exp(-22 * dt);
   for (let a = 0; a < 3; a++) P.sink[a] += (o[a] - P.sink[a]) * k;
   if (P.y < -12) respawn();
 }
 function land(v, id, was) {
   if (id === SPRING && v > 1.5) {
-    P.vy = keys.Space ? clamp(v * 1.12, 15, 27) : Math.max(v * 0.85, 7);
+    P.vy = input.keys.Space ? clamp(v * 1.12, 15, 27) : Math.max(v * 0.85, 7);
     P.ground = false;
     sfx.bounce();
     poke(P.x, P.y, P.z, 0, -6, 0, 2, 2.6);
@@ -1810,7 +1391,7 @@ function land(v, id, was) {
   }
   if (v > 15.5) hurt((v - 14.5) * 0.9);
   if (P.rag) return;
-  if (v > 24 && !keys.Space) {
+  if (v > 24 && !input.keys.Space) {
     P.vy = v * 0.4;
     startRag(2.2);
     poke(P.x, P.y, P.z, 0, -9, 0, 5, 4.5);
@@ -1823,9 +1404,9 @@ function land(v, id, was) {
     if (v > 9) splat(P.x, P.y + 0.1, P.z, ITEM_COLORS[id] || [1, 1, 1], 6, 3);
   }
   if (v > 7.5) {
-    P.vy = v * (keys.Space ? 0.55 : 0.36);
+    P.vy = v * (input.keys.Space ? 0.55 : 0.36);
     P.ground = false;
-    if (keys.Space) P.vy = Math.max(P.vy, 8.6);
+    if (input.keys.Space) P.vy = Math.max(P.vy, 8.6);
   } else P.vy = 0;
 }
 function basis(yaw) {
@@ -1881,7 +1462,7 @@ function stepPose(dt) {
   for (let i = 0; i < RN; i++) {
     poseTarget(i, tmp);
     const core = i <= 2 || i >= 11,
-      K = core ? 900 : 420 / opt.wob,
+      K = core ? 900 : 420 / options.softness,
       C = core ? 38 : 15;
     for (let a = 0; a < 3; a++) {
       const q = i * 3 + a;
@@ -1911,7 +1492,7 @@ function startRag(auto = 0) {
     const X = Math.floor(RX[i * 3]),
       Y = Math.floor(RX[i * 3 + 1]),
       Z = Math.floor(RX[i * 3 + 2]);
-    if (isSolid(X, Y, Z)) {
+    if (world.isSolid(X, Y, Z)) {
       RX[i * 3] = P.x;
       RX[i * 3 + 2] = P.z;
       RX[i * 3 + 1] = Math.max(RX[i * 3 + 1], P.y + 0.1);
@@ -1956,20 +1537,20 @@ function stepRag(dt, mx, mz) {
   let gnd = 0;
   const kx =
       mx *
-      (keys.KeyW ||
-      keys.KeyA ||
-      keys.KeyS ||
-      keys.KeyD ||
-      keys.ArrowUp ||
-      keys.ArrowDown ||
-      keys.ArrowLeft ||
-      keys.ArrowRight
+      (input.keys.KeyW ||
+      input.keys.KeyA ||
+      input.keys.KeyS ||
+      input.keys.KeyD ||
+      input.keys.ArrowUp ||
+      input.keys.ArrowDown ||
+      input.keys.ArrowLeft ||
+      input.keys.ArrowRight
         ? 1
         : 0),
     kz = kx || mz ? mz : 0;
   for (let i = 0; i < RN; i++) {
     const q = i * 3,
-      w = inWater(RX[q], RX[q + 1], RX[q + 2]);
+      w = world.isWaterAt(RX[q], RX[q + 1], RX[q + 2]);
     RV[q + 1] -= (w ? -5 : GRAVITY) * dt;
     if (w) for (let a = 0; a < 3; a++) RV[q + a] *= Math.exp(-2.5 * dt);
     if (i < 3) {
@@ -1981,7 +1562,7 @@ function stepRag(dt, mx, mz) {
       RT[q + a] = RX[q + a] + RV[q + a] * dt;
     }
   }
-  const soft = clamp(1 / Math.sqrt(opt.wob), 0.6, 1.3);
+  const soft = clamp(1 / Math.sqrt(options.softness), 0.6, 1.3);
   for (let it = 0; it < 7; it++)
     for (const [a, b, L, s, min] of LINKS) {
       const A = a * 3,
@@ -2003,7 +1584,7 @@ function stepRag(dt, mx, mz) {
     const q = i * 3;
     for (let a = 0; a < 3; a++) RV[q + a] = clamp((RT[q + a] - RX[q + a]) / dt, -38, 38);
     const v = RV[q + 1];
-    const h = movePt(RX, RV, q, dt, i === 0 ? 0.2 : 0.1, 0.42, 4.5);
+    const h = collision.movePoint(RX, RV, q, dt, i === 0 ? 0.2 : 0.1, 0.42, 4.5);
     if (h & 2) {
       gnd++;
       if (v < -6 && i < 3) sfx.land(clamp(-v / 16, 0.2, 1));
@@ -2015,7 +1596,7 @@ function stepRag(dt, mx, mz) {
       }
   }
   if (gnd) poke(RX[6], RX[7] - 0.2, RX[8], 0, -12 * dt, 0, 0, 1.8);
-  if (keys.Space && P.ragT > (P.flop || 0)) {
+  if (input.keys.Space && P.ragT > (P.flop || 0)) {
     P.flop = P.ragT + 0.45;
     if (gnd) {
       for (let i = 0; i < RN; i++) {
@@ -2031,7 +1612,7 @@ function stepRag(dt, mx, mz) {
       pz = Math.floor(RX[8]);
     if (
       gnd &&
-      getB(px, Math.floor(RX[7] - 0.55), pz) === SPRING &&
+      world.getBlock(px, Math.floor(RX[7] - 0.55), pz) === SPRING &&
       RV[7] > -1 &&
       P.ragT > (P.tr || 0)
     ) {
@@ -2054,20 +1635,16 @@ function stepRag(dt, mx, mz) {
   }
   if (P.auto > 0 && P.ragT > P.auto && Math.hypot(RV[6], RV[7], RV[8]) < 1.5) endRag();
 }
-function topY(x, z) {
-  let y = CH - 1;
-  while (y > 0 && !SOLID[getB(x, y, z)] && getB(x, y, z) !== WATER) y--;
-  return y;
-}
+
 function respawn() {
   for (let r = 0; r < 400; r++) {
     const a = r * 0.7,
       x = Math.round(Math.cos(a) * r * 0.7),
       z = Math.round(Math.sin(a) * r * 0.7),
-      h = terrainH(x, z);
-    if (h > SEA + 1 && h < 34 && (r > 300 || biome(x, z) === 0)) {
-      const y = topY(x, z),
-        t = getB(x, y, z);
+      h = world.terrain.heightAt(x, z);
+    if (h > SEA_LEVEL + 1 && h < 34 && (r > 300 || world.terrain.biomeAt(x, z) === 0)) {
+      const y = world.topBlockHeight(x, z),
+        t = world.getBlock(x, y, z);
       if ((t !== MOSS && r < 300) || t === LEAF || t === LOG) continue;
       P.x = x + 0.5;
       P.z = z + 0.5;
@@ -2078,7 +1655,7 @@ function respawn() {
     }
   }
   P.x = P.z = 0.5;
-  P.y = topY(0, 0) + 2;
+  P.y = world.topBlockHeight(0, 0) + 2;
   snapPose();
 }
 
@@ -2097,7 +1674,7 @@ Object.assign(P, {
 });
 function hurt(n, kx = 0, kz = 0) {
   n = Math.round(n);
-  if (opt.inf || P.dead || n <= 0 || P.inv > 0) return;
+  if (options.freeMode || P.dead || n <= 0 || P.inv > 0) return;
   P.hp = Math.max(0, P.hp - n);
   P.inv = 0.55;
   sfx.hurt();
@@ -2128,26 +1705,26 @@ function hurt(n, kx = 0, kz = 0) {
 }
 function eat() {
   if (P.dead) return;
-  if (opt.inf || P.hp >= 20) {
+  if (options.freeMode || P.hp >= 20) {
     toast('Sua vida já está cheia.');
     return;
   }
-  if (inv[FRUIT] <= 0) {
+  if (inventory.counts[FRUIT] <= 0) {
     toast('Sem frutas. Procure nas folhas rubras.');
     return;
   }
-  inv[FRUIT]--;
+  inventory.counts[FRUIT]--;
   P.hp = Math.min(20, P.hp + 5);
   stats();
   P.swing = 1;
   sfx.eat();
   saveDirty = true;
-  hud();
+  inventory.refresh();
 }
 function stepLife(dt) {
   P.inv -= dt;
   if (P.slow > 0 && (P.slow -= dt) <= 0) $('sap').style.opacity = 0;
-  if (P.stuck && (bodies.indexOf(P.stuck) < 0 || P.dead || opt.inf)) P.stuck = null;
+  if (P.stuck && (bodies.indexOf(P.stuck) < 0 || P.dead || options.freeMode)) P.stuck = null;
   {
     let G = null;
     for (const b of bodies) if (b.ft === 'golem' && near(b.c, 30)) G = b;
@@ -2166,12 +1743,12 @@ function stepLife(dt) {
     }
     return;
   }
-  if (opt.inf) {
+  if (options.freeMode) {
     P.hp = 20;
     return;
   }
   const h = P.rag ? rp(0) : [P.x, P.y + EYE, P.z];
-  if (inWater(...h)) {
+  if (world.isWaterAt(...h)) {
     P.air -= dt;
     if (P.air <= 0) {
       P.air = 1;
@@ -2185,24 +1762,6 @@ function stepLife(dt) {
   }
 }
 
-function stepGoals() {
-  if (dayF < 0.2 && !P.night) P.night = 1;
-  if (dayF > 0.7 && P.night === 1) {
-    P.night = 2;
-    toast('Amanheceu! As criaturas da noite derretem no sol.');
-  }
-  const situation = {
-    has: (...ids) => ids.some((id) => inv[id] > 0),
-    usingWorkbench: GS === 3,
-    survivedNight: P.night >= 2,
-  };
-  let g = 0;
-  while (goal < GOALS.length && GOALS[goal].isDone(situation) && g++ < 9) {
-    goal++;
-    sfx.craft();
-    saveDirty = true;
-  }
-}
 /* tipos de inimigo: vida, tamanho, afunilamento, dano de contato, cor, o que deixa cair */
 const FT = {
   spike: {
@@ -2343,11 +1902,11 @@ function stepGlobs(dt) {
     g.life -= dt;
     g.V[1] -= GRAVITY * 0.55 * dt;
     const v = g.V.slice(),
-      hit = movePt(g.X, g.V, 0, dt, 0.14, 0.1, 2),
+      hit = collision.movePoint(g.X, g.V, 0, dt, 0.14, 0.1, 2),
       X = g.X;
     const me =
       !P.dead &&
-      !opt.inf &&
+      !options.freeMode &&
       Math.hypot(X[0] - P.x, X[2] - P.z) < 0.55 &&
       X[1] > P.y - 0.1 &&
       X[1] < P.y + PH + 0.1;
@@ -2388,7 +1947,7 @@ function stomp(b) {
   if (d < 18) shake = Math.max(shake, 0.75 * (1 - d / 18));
   if (
     d < 6.5 &&
-    !opt.inf &&
+    !options.freeMode &&
     !P.dead &&
     Math.abs(P.y - y) < 2 &&
     (P.ground || P.rag) &&
@@ -2410,7 +1969,7 @@ function foeAI(b, dt) {
     dz = P.z - c[2],
     d = Math.hypot(dx, dz),
     ang = Math.atan2(dx, dz),
-    live = !P.dead && !opt.inf,
+    live = !P.dead && !options.freeMode,
     g = b.ground > 0;
   b.cool -= dt;
   b.tm -= dt;
@@ -2418,7 +1977,7 @@ function foeAI(b, dt) {
     seen[b.ft] = 1;
     toast(F.tip);
   }
-  if (dayF > 0.65 && lightAt(c[0], c[1] + 0.4, c[2])[0] > 0.9) {
+  if (dayCycle.daylight > 0.65 && world.lightAt(c[0], c[1] + 0.4, c[2])[0] > 0.9) {
     b.hp -= dt * (b.ft === 'golem' ? 2.5 : 1.2);
     if (random() < dt * 9) splat(c[0], c[1] + 0.3, c[2], b.col, 1, 2);
   }
@@ -2489,9 +2048,9 @@ function foeAI(b, dt) {
     } else {
       const tx = chase ? P.x + Math.cos(b.ph) * 4.5 : c[0] + Math.cos(b.ph) * 3,
         tz = chase ? P.z + Math.sin(b.ph) * 4.5 : c[2] + Math.sin(b.ph) * 3,
-        ty = (chase ? P.y + 3.4 : c[1]) + Math.sin(T * 2.3 + b.ph) * 0.6;
+        ty = (chase ? P.y + 3.4 : c[1]) + Math.sin(clock.time * 2.3 + b.ph) * 0.6;
       v = [tx - c[0], (ty - c[1]) * 1.6, tz - c[2]].map((q) => clamp(q, -5, 5));
-      if (isSolid(Math.floor(c[0]), Math.floor(c[1] - 1.2), Math.floor(c[2]))) v[1] = 2.5;
+      if (world.isSolid(Math.floor(c[0]), Math.floor(c[1] - 1.2), Math.floor(c[2]))) v[1] = 2.5;
       if (b.think <= 0 && chase && d < 11 && sees(b, 14)) {
         b.st = 'dive';
         b.tm = 1.1;
@@ -2531,9 +2090,15 @@ function foeAI(b, dt) {
         b.V[q + 2] += (f[2] * 11.5 + f[2] * w * ry * 0.5 - b.V[q + 2]) * k;
         b.V[q + 1] -= (f[0] * rx + f[2] * rz) * w * 0.5 * k;
       }
-      if (isSolid(Math.floor(c[0] + f[0] * 0.8), Math.floor(c[1]), Math.floor(c[2] + f[2] * 0.8))) {
+      if (
+        world.isSolid(
+          Math.floor(c[0] + f[0] * 0.8),
+          Math.floor(c[1]),
+          Math.floor(c[2] + f[2] * 0.8),
+        )
+      ) {
         if (
-          isSolid(
+          world.isSolid(
             Math.floor(c[0] + f[0] * 0.8),
             Math.floor(c[1] + 1),
             Math.floor(c[2] + f[2] * 0.8),
@@ -2610,7 +2175,7 @@ function foeAI(b, dt) {
   if (d < 16) st ? sfx.stickyHop() : sfx.spikeHop();
 }
 function pickFoe(cave) {
-  const n = P.night >= 2,
+  const n = dayCycle.nights >= 2,
     w = cave
       ? { spike: 3, roll: 3, stick: 3, spit: n ? 2 : 0 }
       : { spike: 4, stick: 2, moth: 3, spit: n ? 3 : 0, roll: n ? 2 : 0 };
@@ -2621,7 +2186,7 @@ function pickFoe(cave) {
   return 'spike';
 }
 function spawnFoes() {
-  if (opt.inf || P.dead) return;
+  if (options.freeMode || P.dead) return;
   let n = 0,
     big = false;
   for (const b of bodies)
@@ -2634,17 +2199,18 @@ function spawnFoes() {
     r = random(13, 28),
     x = Math.floor(P.x + Math.cos(a) * r),
     z = Math.floor(P.z + Math.sin(a) * r);
-  for (let y = Math.min(CH - 6, Math.floor(P.y) + 9); y > Math.max(1, P.y - 9); y--) {
-    if (!isSolid(x, y, z) || getB(x, y + 1, z) || getB(x, y + 2, z)) continue;
-    const l = lightAt(x + 0.5, y + 1.2, z + 0.5);
-    if (l[1] > 0.15 || l[0] * dayF > 0.22) continue;
+  for (let y = Math.min(WORLD_HEIGHT - 6, Math.floor(P.y) + 9); y > Math.max(1, P.y - 9); y--) {
+    if (!world.isSolid(x, y, z) || world.getBlock(x, y + 1, z) || world.getBlock(x, y + 2, z))
+      continue;
+    const l = world.lightAt(x + 0.5, y + 1.2, z + 0.5);
+    if (l[1] > 0.15 || l[0] * dayCycle.daylight > 0.22) continue;
     const cave = l[0] < 0.6;
-    if (!cave && P.night >= 2 && !big && random() < 0.05) {
+    if (!cave && dayCycle.nights >= 2 && !big && random() < 0.05) {
       let free = true;
       for (let i = -1; i < 2 && free; i++)
         for (let k = -1; k < 2 && free; k++)
           for (let h = 1; h < 5; h++)
-            if (getB(x + i, y + h, z + k)) {
+            if (world.getBlock(x + i, y + h, z + k)) {
               free = false;
               break;
             }
@@ -2661,14 +2227,11 @@ function spawnFoes() {
 const SPIKE = hexToLinear('#d9cdb0');
 
 /* ---------- mirar, quebrar, colocar ---------- */
-let sel = 0,
-  target = null,
+let target = null,
   tBody = null,
   mining = 0,
   mineKey = '',
   grab = null,
-  mouseL = false,
-  mouseR = false,
   placeT = 0,
   hitT = 0,
   cam = { p: [0, 0, 0], r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, -1] };
@@ -2684,7 +2247,7 @@ function ray(o, d, max, liq) {
     td = d.map((v) => Math.abs(1 / (v || 1e-9))),
     tm = d.map((v, i) => (v > 0 ? p[i] + 1 - o[i] : o[i] - p[i]) * td[i]);
   while (t <= max) {
-    const id = getB(p[0], p[1], p[2]);
+    const id = world.getBlock(p[0], p[1], p[2]);
     if (SOLID[id] || (liq && id)) return { p, n, t, id };
     const a = tm[0] < tm[1] ? (tm[0] < tm[2] ? 0 : 2) : tm[1] < tm[2] ? 1 : 2;
     t = tm[a];
@@ -2721,42 +2284,24 @@ function aim() {
   }
   if (tBody) target = null;
 }
-function held() {
-  const id = HOT[sel];
-  return isTool(id) && (opt.inf || inv[id] > 0)
-    ? { id, type: ((id - 24) / 3) | 0, tier: ((id - 24) % 3) + 1 }
-    : null;
-}
-function wear(n = 1) {
-  const h = held();
-  if (!h || opt.inf) return;
-  dur[h.id] -= n;
-  if (dur[h.id] <= 0) {
-    inv[h.id]--;
-    dur[h.id] = inv[h.id] > 0 ? maxUses(h.id) : 0;
-    toast(ITEMS[h.id].name + ' quebrou!');
-    sfx.pop();
-  }
-  saveDirty = true;
-  hud();
-}
+
 function mineSpeed(id) {
-  if (opt.inf) return 3;
-  const h = held(),
+  if (options.freeMode) return 3;
+  const h = inventory.heldTool,
     ok = h && h.type === BLOCKS[id].tool;
   if (BLOCKS[id].tier && !(ok && h.tier >= BLOCKS[id].tier)) return 0.3;
   return ok ? 1.1 + h.tier * 0.75 : 1;
 }
 function breakBlock(p, id) {
   const [x, y, z] = p;
-  setB(x, y, z, 0);
+  world.setBlock(x, y, z, 0);
   poke(x + 0.5, y + 0.5, z + 0.5, 0, 0, 0, -5, 2.4);
   sfx.pop();
   splat(x + 0.5, y + 0.5, z + 0.5, ITEM_COLORS[id], 9);
-  const hq = held(),
+  const hq = inventory.heldTool,
     need = BLOCKS[id].tier || 0;
-  wear();
-  if (!opt.inf && need && !(hq && hq.type === 0 && hq.tier >= need)) {
+  inventory.wearTool();
+  if (!options.freeMode && need && !(hq && hq.type === 0 && hq.tier >= need)) {
     toast('Precisa de uma ' + pickaxeNameForTier(need) + ' (ou melhor) para coletar isso.');
     return;
   }
@@ -2788,7 +2333,7 @@ function use() {
   placeT = 0.24;
   if (target.id === BARREL) {
     const [x, y, z] = target.p;
-    setB(x, y, z, 0);
+    world.setBlock(x, y, z, 0);
     const b = new Body('block', x + 0.5, y + 0.5, z + 0.5, 0.95, BARREL);
     b.fuse = 2.2;
     b.kick(0, 3.5, 0, 0.6);
@@ -2797,11 +2342,11 @@ function use() {
     toast('Corre! Vai estourar!');
     return;
   }
-  if (target.id === WORKBENCH && !keys.KeyC) {
+  if (target.id === WORKBENCH && !input.keys.KeyC) {
     openBag(3);
     return;
   }
-  const id = HOT[sel];
+  const id = inventory.hotbar[inventory.selected];
   if (id === FRUIT) {
     eat();
     return;
@@ -2810,8 +2355,8 @@ function use() {
   const x = target.p[0] + target.n[0],
     y = target.p[1] + target.n[1],
     z = target.p[2] + target.n[2];
-  if (y >= CH || SOLID[getB(x, y, z)]) return;
-  if (!opt.inf && inv[id] <= 0) {
+  if (y >= WORLD_HEIGHT || SOLID[world.getBlock(x, y, z)]) return;
+  if (!options.freeMode && inventory.counts[id] <= 0) {
     toast('Acabou: ' + ITEMS[id].name);
     return;
   }
@@ -2824,36 +2369,24 @@ function use() {
     y < P.y + PH
   )
     return;
-  setB(x, y, z, id);
-  if (!opt.inf) inv[id]--;
+  world.setBlock(x, y, z, id);
+  if (!options.freeMode) inventory.counts[id]--;
   P.swing = 1;
-  for (let a = 0; a < 8; a++) {
-    const X = x + (a & 1),
-      Y = y + ((a >> 1) & 1),
-      Z = z + (a >> 2);
-    if (!inWin(X, Y, Z)) continue;
-    const i = nidx(X, Y, Z),
-      s = [(a & 1) - 0.5, ((a >> 1) & 1) - 0.5, (a >> 2) - 0.5],
-      w = (Math.min(opt.wob, 1.3) * (8 - CNT[i])) / 7;
-    for (let k = 0; k < 3; k++) {
-      D[i * 4 + k] -= s[k] * 0.5 * w;
-      V[i * 3 + k] += s[k] * 5 * w;
-    }
-  }
+  field.squeezeBlock(x, y, z);
   poke(x + 0.5, y + 0.5, z + 0.5, 0, 0, 0, 2.2, 2.6);
   sfx.place();
-  hud();
+  inventory.refresh();
 }
 function throwBlock() {
   if (P.rag) return;
-  const id = HOT[sel];
+  const id = inventory.hotbar[inventory.selected];
   if (!isBlock(id)) return;
-  if (!opt.inf && inv[id] <= 0) {
+  if (!options.freeMode && inventory.counts[id] <= 0) {
     toast('Acabou: ' + ITEMS[id].name);
     return;
   }
-  if (!opt.inf) inv[id]--;
-  hud();
+  if (!options.freeMode) inventory.counts[id]--;
+  inventory.refresh();
   const d = lookDir(),
     o = [P.x, P.y + EYE - 0.15, P.z],
     h = ray(o, d, 1.1);
@@ -2878,7 +2411,7 @@ function stepActions(dt) {
     return;
   }
   const d = lookDir();
-  if (mouseL && tBody && hitT <= 0) {
+  if (input.leftButton && tBody && hitT <= 0) {
     hitT = 0.35;
     P.swing = 1;
     const b = tBody;
@@ -2892,16 +2425,16 @@ function stepActions(dt) {
     else b.think = b.foe ? 0.7 : 1.5;
     if (b.st === 'wind') b.st = '';
     {
-      const h = held();
+      const h = inventory.heldTool;
       b.hp -=
         (b.st === 'dizzy' ? 2 : 1) *
         (h ? (h.type === 3 ? 1.5 + h.tier * 1.5 : h.type === 1 ? 1 + h.tier * 0.8 : 1.5) : 1);
-      wear(h && h.type === 3 ? 1 : 2);
+      inventory.wearTool(h && h.type === 3 ? 1 : 2);
     }
     splat(b.c[0], b.c[1], b.c[2], b.col || ITEM_COLORS[b.id], 6);
     sfx.hit();
   }
-  if (mouseL && target) {
+  if (input.leftButton && target) {
     const k = target.p.join();
     if (k !== mineKey) {
       mineKey = k;
@@ -2940,10 +2473,10 @@ function stepActions(dt) {
       breakBlock(target.p, target.id);
     }
   } else mining = 0;
-  if (mouseR && placeT <= 0 && !grab && target && target.id !== BARREL) use();
+  if (input.rightButton && placeT <= 0 && !grab && target && target.id !== BARREL) use();
   if (grab) {
     const b = grab;
-    if (!mouseR || bodies.indexOf(b) < 0 || !near(b.c, 9)) {
+    if (!input.rightButton || bodies.indexOf(b) < 0 || !near(b.c, 9)) {
       b.held = false;
       grab = null;
     } else {
@@ -2964,7 +2497,7 @@ const rp = (i) => [RX[i * 3], RX[i * 3 + 1], RX[i * 3 + 2]];
 function visible(pl, x, z) {
   for (const p of pl) {
     const X = p[0] > 0 ? x + 17 : x - 1,
-      Y = p[1] > 0 ? CH : 0,
+      Y = p[1] > 0 ? WORLD_HEIGHT : 0,
       Z = p[2] > 0 ? z + 17 : z - 1;
     if (p[0] * X + p[1] * Y + p[2] * Z + p[3] < 0) return false;
   }
@@ -3073,7 +2606,7 @@ function face(co, l, blink, y, s, zf) {
   }
 }
 function drawPlayer(head) {
-  const l = lightAt(P.x, P.y + 1, P.z),
+  const l = world.lightAt(P.x, P.y + 1, P.z),
     m = [l[0], l[1], 0, 0.8],
     rt = normalize(subtract(rp(11), rp(12)));
   const limb = (a, b, w0, w1, c) => {
@@ -3116,7 +2649,7 @@ function drawPlayer(head) {
     for (let i = 0; i < 8; i++)
       if ((i >> 1) & 1) for (let k = 0; k < 3; k++) co[i * 3 + k] += lag[k];
     draw(mPill, co, LAR2, m);
-    face(co, l, P.rag || T % 3.7 < 0.1, 0.55, 0.2, 0.9);
+    face(co, l, P.rag || clock.time % 3.7 < 0.1, 0.55, 0.2, 0.9);
     if (P.rag) draw(mBall, co, DARK, m, [0.4, 0.2, 0.93], [0.2, 0.2, 0.08]);
     else draw(mPill, co, DARK, m, [0.4, 0.27, 0.95], [0.2, 0.06, 0.05]);
     draw(mBall, co, BLUSH, m, [0.08, 0.3, 0.9], [0.16, 0.12, 0.08]);
@@ -3135,7 +2668,7 @@ function drawFoe(b, l) {
   const m = [l[0], l[1], 0.1, 1],
     ft = b.ft;
   if (ft === 'spit') {
-    const w = b.think < 0.45 && b.ground > 0 ? 0.07 * Math.sin(T * 30) : 0;
+    const w = b.think < 0.45 && b.ground > 0 ? 0.07 * Math.sin(clock.time * 30) : 0;
     draw(mPill, TC, b.col, m, [-w, 0, -w], [1 + 2 * w, 1, 1 + 2 * w]);
     draw(mPill, TC, RING, m, [0.06, 0.86, 0.06], [0.88, 0.18, 0.88]);
     draw(mBall, TC, DARK, m, [0.17, 0.9, 0.17], [0.66, 0.17, 0.66]);
@@ -3170,7 +2703,7 @@ function drawFoe(b, l) {
     }
     if (b.st === 'dizzy')
       for (let i = 0; i < 3; i++) {
-        const a = T * 5 + i * 2.1;
+        const a = clock.time * 5 + i * 2.1;
         draw(
           mBall,
           TC,
@@ -3266,14 +2799,14 @@ function drawBodies(pl) {
     for (let i = 0; i < 8; i++)
       for (let k = 0; k < 3; k++)
         TC[i * 3 + k] =
-          g.X[k] + (((i >> k) & 1) - 0.5) * 0.34 * (1 + 0.18 * Math.sin(T * 19 + k * 2));
-    const l = lightAt(...g.X);
+          g.X[k] + (((i >> k) & 1) - 0.5) * 0.34 * (1 + 0.18 * Math.sin(clock.time * 19 + k * 2));
+    const l = world.lightAt(...g.X);
     draw(mBall, TC, SEIVA, [l[0], l[1], 0.35, 0]);
   }
   for (const b of bodies) {
     if (pl && !near(b.c, 60)) continue;
     for (let i = 0; i < 24; i++) TC[i] = b.X[i] + b.off[i % 3];
-    const l = lightAt(b.c[0], b.c[1] + 0.3, b.c[2]);
+    const l = world.lightAt(b.c[0], b.c[1] + 0.3, b.c[2]);
     if (b.foe) drawFoe(b, l);
     else if (b.kind === 'mob') {
       const m = [l[0], l[1], 0.0, 1];
@@ -3320,12 +2853,12 @@ function drawBodies(pl) {
       w = 0.5 - st * 0.6;
     f.ids.forEach((id, n) => {
       for (let i = 0; i < 8; i++) {
-        const sw = st * 0.5 * Math.sin(T * 17 + (n + ((i >> 1) & 1)) * 1.3 + f.x);
+        const sw = st * 0.5 * Math.sin(clock.time * 17 + (n + ((i >> 1) & 1)) * 1.3 + f.x);
         TC[i * 3] = f.x + 0.5 + ((i & 1) * 2 - 1) * w + sw;
         TC[i * 3 + 1] = f.y + n + ((i >> 1) & 1) * (1 + st) - st * 0.5;
         TC[i * 3 + 2] = f.z + 0.5 + ((i >> 2) * 2 - 1) * w + sw;
       }
-      const l = lightAt(f.x + 0.5, f.y + n + 0.5, f.z + 0.5),
+      const l = world.lightAt(f.x + 0.5, f.y + n + 0.5, f.z + 0.5),
         e = id === LANTERN ? 1.1 : 0,
         ore = isOre(id);
       draw(mBox, TC, tintedBlockColor(ore ? BASALT : id, f.x + 0.5, f.z + 0.5), [l[0], l[1], e, 1]);
@@ -3367,7 +2900,7 @@ function drawBodies(pl) {
       TC[i * 3 + 1] = p.X[1] + t * (s + Math.abs(p.V[1]) * v * 0.1);
       TC[i * 3 + 2] = p.X[2] + ((i >> 2) - 0.5) * s + t * p.V[2] * v * 0.2;
     }
-    const l = lightAt(...p.X);
+    const l = world.lightAt(...p.X);
     draw(mBall, TC, p.col, [l[0], l[1], 0, 0]);
   }
 }
@@ -3387,7 +2920,7 @@ function stepArm(dt) {
   swV[1] += Math.sin(P.phase * 2) * hs * dt * 4;
   swV[0] += Math.cos(P.phase) * hs * dt * 3;
   for (let a = 0; a < 3; a++) {
-    swV[a] += ((-sw[a] * 170) / opt.wob - swV[a] * 7) * dt;
+    swV[a] += ((-sw[a] * 170) / options.softness - swV[a] * 7) * dt;
     sw[a] = clamp(sw[a] + swV[a] * dt, -0.28, 0.28);
   }
 }
@@ -3396,7 +2929,7 @@ function camPt(x, y, z) {
   return [0, 1, 2].map((k) => p[k] + r[k] * x + u[k] * y - f[k] * z);
 }
 function drawArm() {
-  const l = lightAt(...cam.p),
+  const l = world.lightAt(...cam.p),
     m = [l[0], l[1], 0, 0.8],
     s = Math.sin(P.swing * Math.PI),
     A = camPt(0.5, -0.62, -0.28),
@@ -3416,9 +2949,9 @@ function drawArm() {
     LAR2,
     m,
   );
-  const id = HOT[sel];
+  const id = inventory.hotbar[inventory.selected];
   if (!id) return;
-  const ht = held();
+  const ht = inventory.heldTool;
   if (ht || id === ROD) {
     const q = (x, y, z) =>
         camPt(x - s * 0.24 + sw[0] * 1.2, y - s * 0.14 + sw[1] * 1.2, z - s * 0.24),
@@ -3453,7 +2986,7 @@ function drawArm() {
     }
     return;
   }
-  if (!opt.inf && inv[id] <= 0) return;
+  if (!options.freeMode && inventory.counts[id] <= 0) return;
   const c = [0.3 - s * 0.2 + sw[0] * 1.15, -0.23 + s * 0.18 + sw[1] * 1.15, -0.84 - s * 0.24],
     h = 0.115,
     co = TC;
@@ -3486,18 +3019,15 @@ function drawArm() {
   if (id === BARREL)
     draw(mBox, co, [0.9, 0.9, 0.9], [l[0], l[1], 0, 0], [-0.02, 0.38, -0.02], [1.04, 0.24, 1.04]);
 }
-let day = 0.12,
-  dayF = 1;
 
 function env() {
-  const a = day * Math.PI * 2,
-    sun = normalize([Math.cos(a), Math.sin(a), 0.35]),
+  const sun = dayCycle.sunDirection(),
     h = sun[1];
-  dayF = smoothstep(-0.12, 0.25, h);
+  dayCycle.updateDaylight();
   const dusk = Math.max(0, 1 - Math.abs(h) / 0.32) * 0.8;
-  const top = mixColor([0.012, 0.012, 0.055], [0.15, 0.4, 0.62], dayF),
+  const top = mixColor([0.012, 0.012, 0.055], [0.15, 0.4, 0.62], dayCycle.daylight),
     hor = mixColor(
-      mixColor([0.03, 0.03, 0.1], [0.78, 0.79, 0.72], dayF),
+      mixColor([0.03, 0.03, 0.1], [0.78, 0.79, 0.72], dayCycle.daylight),
       [1, 0.42, 0.3],
       dusk * smoothstep(-0.25, 0.05, h),
     );
@@ -3512,7 +3042,7 @@ function env() {
       h > -0.03
         ? mixColor([1.3, 0.6, 0.32], [1.25, 1.1, 0.88], smoothstep(0.05, 0.4, h)).map((v) => v * k)
         : [0.13 * k, 0.19 * k, 0.3 * k],
-    amb: mixColor([0.075, 0.085, 0.17], [0.5, 0.6, 0.68], dayF),
+    amb: mixColor([0.075, 0.085, 0.17], [0.5, 0.6, 0.68], dayCycle.daylight),
   };
 }
 function shadowM(L) {
@@ -3549,9 +3079,9 @@ function setT(p, vp) {
   gl.useProgram(p.p);
   gl.uniformMatrix4fv(p.u.uVP, false, vp);
   gl.uniform1i(p.u.uField, 0);
-  gl.uniform3i(p.u.uBase, base[0], base[2] * 0 + base[1], base[2]);
-  gl.uniform1f(p.u.uT2, T);
-  gl.uniform1f(p.u.uWob, opt.wob);
+  gl.uniform3i(p.u.uBase, field.origin[0], field.origin[1], field.origin[2]);
+  gl.uniform1f(p.u.uT2, clock.time);
+  gl.uniform1f(p.u.uWob, options.softness);
 }
 function setC(p, E, sm, fogC, fog) {
   gl.uniform3fv(p.u.uCam, cam.p);
@@ -3560,9 +3090,9 @@ function setC(p, E, sm, fogC, fog) {
   gl.uniform3fv(p.u.uAmb, E.amb);
   gl.uniform3fv(p.u.uFogC, fogC);
   gl.uniform1f(p.u.uFog, fog);
-  if (p.u.uT) gl.uniform1f(p.u.uT, T);
-  gl.uniform1f(p.u.uShOn, opt.sh ? 1 : 0);
-  gl.uniform1f(p.u.uPx, opt.px ? 1 : 0);
+  if (p.u.uT) gl.uniform1f(p.u.uT, clock.time);
+  gl.uniform1f(p.u.uShOn, options.shadows ? 1 : 0);
+  gl.uniform1f(p.u.uPx, options.pixelated ? 1 : 0);
   gl.uniform1i(p.u.uSh, 1);
   gl.uniformMatrix4fv(p.u.uSM, false, sm);
 }
@@ -3586,13 +3116,25 @@ function render(dt) {
     sm = shadowM(E.L);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_3D, fTex);
-  if (fieldAwake > 0 || T < 1)
-    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, NX, NZ, NY, gl.RGBA, gl.FLOAT, D);
+  if (field.isAwake || clock.time < 1)
+    gl.texSubImage3D(
+      gl.TEXTURE_3D,
+      0,
+      0,
+      0,
+      0,
+      FIELD_SIZE.x,
+      FIELD_SIZE.z,
+      FIELD_SIZE.y,
+      gl.RGBA,
+      gl.FLOAT,
+      field.displacement,
+    );
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, sTex);
   gl.enable(gl.DEPTH_TEST);
   gl.disable(gl.BLEND);
-  if (opt.sh) {
+  if (options.shadows) {
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, sFb);
     gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
@@ -3602,8 +3144,8 @@ function render(dt) {
     gl.disable(gl.CULL_FACE);
     setT(pTS, sm);
     const pl = viewPlanes(sm);
-    for (const c of chunks.values())
-      if (c.o && visible(pl, c.cx * 16, c.cz * 16)) drawChunk(pTS, c, 'o');
+    for (const c of world.chunks.values())
+      if (c.opaqueMesh && visible(pl, c.cx * 16, c.cz * 16)) drawChunk(pTS, c, 'opaqueMesh');
     curE = pES;
     gl.useProgram(pES.p);
     gl.uniformMatrix4fv(pES.u.uVP, false, sm);
@@ -3622,7 +3164,7 @@ function render(dt) {
     perspectiveMatrix(fov, as, 0.05, 500),
     viewMatrix(cam.p, cam.r, cam.u, cam.f),
   );
-  const wet = inWater(...cam.p);
+  const wet = world.isWaterAt(...cam.p);
   $('water').style.opacity = wet ? 1 : 0;
   gl.depthMask(false);
   gl.disable(gl.DEPTH_TEST);
@@ -3640,19 +3182,19 @@ function render(dt) {
   gl.uniform3fv(pK.u.uTop, E.top);
   gl.uniform3fv(pK.u.uHor, E.hor);
   gl.uniform3fv(pK.u.uSun, E.sun);
-  gl.uniform1f(pK.u.uT, T);
-  gl.uniform1f(pK.u.uNight, 1 - dayF);
+  gl.uniform1f(pK.u.uT, clock.time);
+  gl.uniform1f(pK.u.uNight, 1 - dayCycle.daylight);
   gl.uniform2f(pK.u.uCamXZ, cam.p[0], cam.p[2]);
   gl.bindVertexArray(lineVao);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.enable(gl.DEPTH_TEST);
   gl.depthMask(true);
-  const fog = wet ? 20 : opt.rd * 16 - 4,
-    fc = wet ? [0.05, 0.25, 0.6].map((v) => v * (0.15 + 0.85 * dayF)) : E.hor,
+  const fog = wet ? 20 : options.viewDistance * 16 - 4,
+    fc = wet ? [0.05, 0.25, 0.6].map((v) => v * (0.15 + 0.85 * dayCycle.daylight)) : E.hor,
     pl = viewPlanes(VP),
     vis = [];
-  for (const c of chunks.values())
-    if ((c.o || c.t) && visible(pl, c.cx * 16, c.cz * 16)) {
+  for (const c of world.chunks.values())
+    if ((c.opaqueMesh || c.clearMesh) && visible(pl, c.cx * 16, c.cz * 16)) {
       c.d = (c.cx * 16 + 8 - cam.p[0]) ** 2 + (c.cz * 16 + 8 - cam.p[2]) ** 2;
       vis.push(c);
     }
@@ -3660,7 +3202,7 @@ function render(dt) {
   setT(pT, VP);
   setC(pT, E, sm, fc, fog);
   gl.enable(gl.CULL_FACE);
-  for (const c of vis) if (c.o) drawChunk(pT, c, 'o');
+  for (const c of vis) if (c.opaqueMesh) drawChunk(pT, c, 'opaqueMesh');
   gl.disable(gl.CULL_FACE);
   curE = pE;
   gl.useProgram(pE.p);
@@ -3678,7 +3220,7 @@ function render(dt) {
         Y = target.p[1] + ((i >> 1) & 1),
         Z = target.p[2] + (i >> 2),
         o = [0, 0, 0];
-      nodeDisp(X, Y, Z, o);
+      field.addNodeOffset(X, Y, Z, o);
       const g = 0.012;
       q.push([
         X + o[0] + ((i & 1) * 2 - 1) * g,
@@ -3715,7 +3257,7 @@ function render(dt) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   setT(pT, VP);
   setC(pT, E, sm, fc, fog);
-  for (let i = vis.length; i--;) if (vis[i].t) drawChunk(pT, vis[i], 't');
+  for (let i = vis.length; i--;) if (vis[i].clearMesh) drawChunk(pT, vis[i], 'clearMesh');
   gl.disable(gl.BLEND);
   if (fpv && !P.rag && running) {
     gl.useProgram(pE.p);
@@ -3734,15 +3276,15 @@ function render(dt) {
 
 /* ---------- interface ---------- */
 const hudBar = $('bar');
-HOT.forEach((id, i) => {
+inventory.hotbar.forEach((id, i) => {
   const s = document.createElement('div');
   s.className = 'slot';
   s.innerHTML = `<i>${(i + 1) % 10}</i><div class="ico"></div><b></b><u></u>`;
   hudBar.append(s);
 });
 const durCss = (id) => {
-  if (!isTool(id) || opt.inf || !dur[id]) return '';
-  const f = dur[id] / maxUses(id);
+  if (!isTool(id) || options.freeMode || !inventory.usesLeft[id]) return '';
+  const f = inventory.usesLeft[id] / maxUses(id);
   return f >= 1
     ? ''
     : `display:block;width:${f * 76}%;background:${f > 0.5 ? '#8fc14f' : f > 0.2 ? '#f0b030' : '#e04a2c'}`;
@@ -3755,27 +3297,30 @@ function stats() {
       e.style.setProperty('--f', clamp(P[k] - i * 2, 0, 2) * 50 + '%'),
     );
   $('air').textContent = P.air < 11.5 ? 'Fôlego ' + Math.max(0, Math.ceil(P.air)) : '';
-  $('stats').style.display = opt.inf ? 'none' : '';
+  $('stats').style.display = options.freeMode ? 'none' : '';
 }
-function hud() {
+function drawHud() {
   stats();
-  HOT.forEach((id, i) => {
-    if (id && !opt.inf && inv[id] <= 0) HOT[i] = 0;
-  });
   [...hudBar.children].forEach((s, i) => {
-    const n = inv[HOT[i]];
-    s.querySelector('.ico').style.background = itemIcon(HOT[i]);
-    s.classList.toggle('on', i === sel);
+    const n = inventory.counts[inventory.hotbar[i]];
+    s.querySelector('.ico').style.background = itemIcon(inventory.hotbar[i]);
+    s.classList.toggle('on', i === inventory.selected);
     s.querySelector('b').textContent =
-      !HOT[i] || (isTool(HOT[i]) && n < 2) ? '' : opt.inf ? '∞' : n;
-    s.querySelector('u').style.cssText = durCss(HOT[i]);
+      !inventory.hotbar[i] || (isTool(inventory.hotbar[i]) && n < 2)
+        ? ''
+        : options.freeMode
+          ? '∞'
+          : n;
+    s.querySelector('u').style.cssText = durCss(inventory.hotbar[i]);
   });
 }
 let nameT;
 function select(i) {
-  sel = (i + 10) % 10;
-  hud();
-  $('name').textContent = HOT[sel] ? ITEMS[HOT[sel]].name : '';
+  inventory.select(i);
+  inventory.refresh();
+  $('name').textContent = inventory.hotbar[inventory.selected]
+    ? ITEMS[inventory.hotbar[inventory.selected]].name
+    : '';
   $('name').style.opacity = 1;
   clearTimeout(nameT);
   nameT = setTimeout(() => ($('name').style.opacity = 0), 1400);
@@ -3788,127 +3333,51 @@ function toast(t) {
   toastT = setTimeout(() => ($('toast').style.opacity = 0), 3200);
 }
 /* grade de montagem: o formato importa; aceita espelhado e em qualquer canto */
-function shape() {
-  let x0 = 9,
-    y0 = 9,
-    x1 = -1,
-    y1 = -1;
-  for (let i = 0; i < GS * GS; i++)
-    if (grid[i]) {
-      const x = i % GS,
-        y = (i / GS) | 0;
-      x0 = Math.min(x0, x);
-      x1 = Math.max(x1, x);
-      y0 = Math.min(y0, y);
-      y1 = Math.max(y1, y);
-    }
-  if (x1 < 0) return null;
-  const w = x1 - x0 + 1,
-    h = y1 - y0 + 1,
-    c = [];
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      const g = grid[(y + y0) * GS + x + x0];
-      c.push(g ? g.id : 0);
-    }
-  return { w, h, c };
-}
-function match() {
-  const g = shape();
-  if (!g) return null;
-  return (
-    RECIPES.find(
-      (r) =>
-        r.width === g.w &&
-        r.height === g.h &&
-        (r.cells.every((v, i) => v === g.c[i]) ||
-          r.cells.every((v, i) => v === g.c[((i / g.w) | 0) * g.w + g.w - 1 - (i % g.w)])),
-    ) || null
-  );
-}
-function clearGrid() {
-  for (const g of grid) if (g) give(g.id, g.n);
-  grid = [];
-}
-function putCell(i) {
-  const g = grid[i];
-  if (pick && (opt.inf || inv[pick] > 0) && (!g || g.id === pick) && !isTool(pick)) {
-    if (!opt.inf) inv[pick]--;
-    if (g) g.n++;
-    else grid[i] = { id: pick, n: 1 };
-    sfx.putInGrid();
-  } else if (g) takeCell(i);
-}
-function takeCell(i) {
-  const g = grid[i];
-  if (!g) return;
-  if (!opt.inf) give(g.id);
-  if (--g.n <= 0) grid[i] = null;
-}
-function craft() {
-  const r = match();
-  if (!r) return;
-  for (let i = 0; i < 9; i++) if (grid[i] && --grid[i].n <= 0) grid[i] = null;
-  give(r.output, r.quantity);
-  sfx.craft();
-  stepGoals();
-}
-function autoFill(r) {
-  clearGrid();
-  r.cells.forEach((id, i) => {
-    if (id) {
-      if (!opt.inf) inv[id]--;
-      grid[((i / r.width) | 0) * GS + (i % r.width)] = { id, n: 1 };
-    }
-  });
-}
-const need = (r) => {
-  const m = {};
-  for (const id of r.cells) if (id) m[id] = (m[id] || 0) + 1;
-  return m;
-};
-function total(id) {
-  let n = inv[id];
-  for (const g of grid) if (g && g.id === id) n += g.n;
-  return n;
-}
+
 function setSlot(i) {
   if (!pick) return;
-  const o = HOT.indexOf(pick);
-  if (o >= 0) HOT[o] = HOT[i];
-  HOT[i] = pick;
-  saveDirty = true;
+  inventory.assignSlot(i, pick);
   sfx.place();
 }
 function bagUI() {
-  hud();
+  inventory.refresh();
   const cell = (id, n, at) =>
     `<div class="cell" ${at}><div class="ico" style='background:${itemIcon(id)}'></div>${n > 1 ? `<b>${n}</b>` : ''}<u style="${durCss(id)}"></u></div>`;
-  $('bagT').textContent = GS === 3 ? 'Bancada' : 'Mochila';
-  $('grid').style.gridTemplateColumns = `repeat(${GS},56px)`;
+  $('bagT').textContent = craftingGrid.isWorkbench ? 'Bancada' : 'Mochila';
+  $('grid').style.gridTemplateColumns = `repeat(${craftingGrid.size},56px)`;
   let h = '';
-  for (let i = 0; i < GS * GS; i++)
-    h += cell(grid[i] ? grid[i].id : 0, grid[i] ? grid[i].n : 0, `data-cell="${i}"`);
+  for (let i = 0; i < craftingGrid.size * craftingGrid.size; i++)
+    h += cell(
+      craftingGrid.cells[i] ? craftingGrid.cells[i].id : 0,
+      craftingGrid.cells[i] ? craftingGrid.cells[i].count : 0,
+      `data-cell="${i}"`,
+    );
   $('grid').innerHTML = h;
-  const m = match();
+  const m = craftingGrid.findRecipe();
   $('out').innerHTML = m ? cell(m.output, m.quantity, 'data-out="1"') : cell(0, 0, '');
   $('outN').textContent = m ? ITEMS[m.output].name : '';
   h = '';
   for (let id = 1; id < 36; id++) {
-    if (!ITEMS[id] || id === WATER || id === BEDROCK || (!opt.inf && !inv[id])) continue;
-    h += `<button class="it${pick === id ? ' sel' : ''}" data-id="${id}"><div class="ico" style='background:${itemIcon(id)}'></div><span>${ITEMS[id].name} <b>${opt.inf ? '∞' : inv[id]}</b></span></button>`;
+    if (
+      !ITEMS[id] ||
+      id === WATER ||
+      id === BEDROCK ||
+      (!options.freeMode && !inventory.counts[id])
+    )
+      continue;
+    h += `<button class="it${pick === id ? ' sel' : ''}" data-id="${id}"><div class="ico" style='background:${itemIcon(id)}'></div><span>${ITEMS[id].name} <b>${options.freeMode ? '∞' : inventory.counts[id]}</b></span></button>`;
   }
   $('inv').innerHTML = h || 'Vazia. Quebre um tronco para começar!';
-  $('hb').innerHTML = HOT.map((id, i) => cell(id, opt.inf ? 0 : inv[id], `data-slot="${i}"`)).join(
-    '',
-  );
+  $('hb').innerHTML = inventory.hotbar
+    .map((id, i) => cell(id, options.freeMode ? 0 : inventory.counts[id], `data-slot="${i}"`))
+    .join('');
   $('recs').innerHTML = '';
   for (const r of RECIPES) {
-    const big = r.width > GS || r.height > GS,
-      nd = need(r),
+    const big = !craftingGrid.fits(r),
+      nd = ingredientsOf(r),
       d = document.createElement('button');
     d.className = 'rec';
-    d.disabled = big || (!opt.inf && !Object.entries(nd).every(([i, q]) => total(+i) >= q));
+    d.disabled = !craftingGrid.canMake(r);
     d.innerHTML = `<div class="mini" style="grid-template-columns:repeat(${r.width},14px)">${r.cells.map((id) => `<i style='background:${id ? itemIcon(id) : '#ffffff12'}'></i>`).join('')}</div><div>${r.quantity > 1 ? r.quantity + 'x ' : ''}${ITEMS[r.output].name}<small>${
       big
         ? 'Precisa da Bancada'
@@ -3917,7 +3386,7 @@ function bagUI() {
             .join(' + ')
     }</small></div><div class="ico" style='background:${itemIcon(r.output)}'></div>`;
     d.onclick = () => {
-      autoFill(r);
+      craftingGrid.fill(r);
       bagUI();
     };
     $('recs').append(d);
@@ -3936,8 +3405,8 @@ $('bag').addEventListener('pointerdown', (e) => {
       ghost.style.background = itemIcon(pick);
     }
     if (pick === FRUIT && e.button === 2) eat();
-  } else if (d.cell) e.button === 2 ? takeCell(+d.cell) : putCell(+d.cell);
-  else if (d.out) craft();
+  } else if (d.cell) e.button === 2 ? craftingGrid.take(+d.cell) : craftingGrid.put(+d.cell, pick);
+  else if (d.out) craftingGrid.craft();
   else setSlot(+d.slot);
   e.preventDefault();
   bagUI();
@@ -3955,7 +3424,7 @@ addEventListener('pointerup', (e) => {
   const el = document.elementFromPoint(e.clientX, e.clientY),
     t = el && el.closest('[data-cell],[data-slot]');
   if (!t || !bagOpen) return;
-  if (t.dataset.cell) putCell(+t.dataset.cell);
+  if (t.dataset.cell) craftingGrid.put(+t.dataset.cell, pick);
   else setSlot(+t.dataset.slot);
   bagUI();
 });
@@ -3972,12 +3441,11 @@ for (const [id, k] of [
   ['oSens', 'sens'],
   ['oVol', 'vol'],
 ]) {
-  $(id).value = opt[k];
+  $(id).value = options.values[k];
   $(id).oninput = (e) => {
-    opt[k] = +e.target.value;
-    store.set('jellycraft.opt', opt);
-    if (k === 'vol') synth.setVolume(opt.vol);
-    fieldAwake = 2;
+    options.change(k, +e.target.value);
+    if (k === 'vol') synth.setVolume(options.volume);
+    field.wakeFor(2);
   };
 }
 for (const [id, k] of [
@@ -3985,21 +3453,17 @@ for (const [id, k] of [
   ['oInf', 'inf'],
   ['oPx', 'px'],
 ]) {
-  $(id).checked = opt[k];
+  $(id).checked = options.values[k];
   $(id).onchange = (e) => {
-    opt[k] = e.target.checked;
-    store.set('jellycraft.opt', opt);
-    hud();
+    options.change(k, e.target.checked);
+    inventory.refresh();
   };
 }
-$('oGrav').value = opt.grav;
+$('oGrav').value = options.blockGravity;
 $('oGrav').onchange = (e) => {
-  opt.grav = +e.target.value;
-  store.set('jellycraft.opt', opt);
+  options.change('grav', +e.target.value);
 };
 let lockT = -1e4,
-  GS = 2,
-  grid = [],
   pick = 0,
   running = false,
   noLock = false,
@@ -4007,19 +3471,18 @@ let lockT = -1e4,
   tips = 0,
   locking = false;
 function clearInput() {
-  for (const k in keys) keys[k] = false;
-  mouseL = mouseR = false;
+  input.clear();
 }
 function play() {
-  clearGrid();
-  synth.start(opt.vol);
+  craftingGrid.returnItems();
+  synth.start(options.volume);
   running = true;
   bagOpen = false;
   $('menu').classList.add('hide');
   $('bag').classList.add('hide');
   $('hud').classList.remove('hide');
   clearInput();
-  hud();
+  inventory.refresh();
   lock();
   if (document.activeElement) document.activeElement.blur();
   if (!tips) {
@@ -4046,7 +3509,7 @@ function lock() {
   }
 }
 function pause() {
-  clearGrid();
+  craftingGrid.returnItems();
   running = false;
   clearInput();
   $('hud').classList.add('hide');
@@ -4057,8 +3520,8 @@ function pause() {
   if (document.pointerLockElement) document.exitPointerLock();
 }
 function openBag(n = 2) {
-  GS = n === 3 ? 3 : 2;
-  stepGoals();
+  craftingGrid.size = n === 3 ? 3 : 2;
+  goals.update();
   pick = 0;
   running = false;
   bagOpen = true;
@@ -4071,7 +3534,7 @@ $('play').onclick = play;
 $('closeBag').onclick = play;
 $('fresh').onclick = () => {
   const b = $('fresh');
-  if (save || saveDirty || edits.size) {
+  if (save || saveDirty || world.edits.size) {
     if (!b.dataset.ok) {
       b.dataset.ok = 1;
       b.textContent = 'Apagar o mundo atual?';
@@ -4084,34 +3547,29 @@ $('fresh').onclick = () => {
   }
   delete b.dataset.ok;
   b.textContent = 'Novo mundo';
-  seed = (Math.random() * 1e9) | 0;
-  edits = new Map();
-  inv = newInv();
-  goal = 0;
-  dur = {};
-  grid = [];
-  HOT.fill(0);
-  HOT[9] = FRUIT;
+  const seed = (Math.random() * 1e9) | 0;
+  inventory.reset();
+  goals.completed = 0;
+  craftingGrid.cells = [];
   P.hp = 20;
-  P.dead = P.night = 0;
+  P.dead = 0;
   P.air = 12;
   P.fly = false;
   save = null;
-  for (const c of chunks.values()) {
-    upload(c.o, null, 0);
-    upload(c.t, null, 0);
+  for (const c of world.chunks.values()) {
+    upload(c.opaqueMesh, null, 0);
+    upload(c.clearMesh, null, 0);
   }
-  chunks.clear();
-  lastK = -1;
+  world.startOver(seed);
   bodies.length = drops.length = flow.length = falls.length = treeQ.length = globs.length = 0;
   P.stuck = null;
   P.slow = 0;
   $('sap').style.opacity = 0;
   gq.clear();
   if (P.rag) endRag();
-  day = 0.12;
+  dayCycle.reset();
   respawn();
-  base[1] = -1e6;
+  field.reset();
   saveDirty = true;
   play();
 };
@@ -4132,7 +3590,7 @@ addEventListener('mousemove', (e) => {
   if (!document.pointerLockElement && !noLock) return;
   if (performance.now() - lockT < 90 || Math.abs(e.movementX) > 400 || Math.abs(e.movementY) > 400)
     return;
-  const k = 0.0023 * opt.sens;
+  const k = 0.0023 * options.mouseSensitivity;
   P.yaw -= clamp(e.movementX, -250, 250) * k;
   P.pitch = clamp(P.pitch - clamp(e.movementY, -250, 250) * k, -1.55, 1.55);
 });
@@ -4140,24 +3598,24 @@ cv.addEventListener('mousedown', (e) => {
   if (!running) return;
   if (!document.pointerLockElement && noLock) lock();
   if (e.button === 0) {
-    mouseL = true;
+    input.leftButton = true;
     hitT = 0;
   }
   if (e.button === 2 && !P.rag) {
-    mouseR = true;
+    input.rightButton = true;
     aim();
     use();
   }
 });
 addEventListener('mouseup', (e) => {
-  if (e.button === 0) mouseL = false;
-  if (e.button === 2) mouseR = false;
+  if (e.button === 0) input.leftButton = false;
+  if (e.button === 2) input.rightButton = false;
 });
 addEventListener('contextmenu', (e) => e.preventDefault());
 addEventListener(
   'wheel',
   (e) => {
-    if (running) select(sel + (e.deltaY > 0 ? 1 : -1));
+    if (running) select(inventory.selected + (e.deltaY > 0 ? 1 : -1));
   },
   { passive: true },
 );
@@ -4178,16 +3636,16 @@ addEventListener('keydown', (e) => {
   }
   if (!running) return;
   if (/^(Space|Arrow|Digit|Key|Tab|Shift|Slash|Quote)/.test(e.code)) e.preventDefault();
-  keys[e.code] = true;
+  input.keys[e.code] = true;
   if (e.repeat) return;
   if (e.code.startsWith('Digit')) select((+e.code[5] + 9) % 10);
   if (e.code === 'KeyF') eat();
   if (e.code === 'Space') {
-    if (opt.inf && !P.rag && T - (P.sp || -9) < 0.32) {
+    if (options.freeMode && !P.rag && clock.time - (P.sp || -9) < 0.32) {
       P.fly = !P.fly;
       P.vy = 0;
       P.sp = -9;
-    } else P.sp = T;
+    } else P.sp = clock.time;
   }
   if (e.code === 'KeyR' && !P.dead) {
     if (P.rag) endRag();
@@ -4200,7 +3658,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyQ') throwBlock();
 });
 addEventListener('keyup', (e) => {
-  keys[e.code] = false;
+  input.keys[e.code] = false;
 });
 addEventListener('blur', () => {
   clearInput();
@@ -4215,54 +3673,52 @@ addEventListener('pagehide', doSave);
 function doSave() {
   if (!saveDirty && !save && !tips) return;
   settle();
-  const e = {};
-  for (const [k, m] of edits) e[k] = [...m].flat();
   save = {
-    seed,
-    e,
+    seed: world.seed,
+    e: world.exportEdits(),
     v: 4,
-    inv: inv.map((v, i) => grid.reduce((a, g) => a + (g && g.id === i && !opt.inf ? g.n : 0), v)),
-    dur,
-    goal,
-    hot: HOT.slice(),
+    inv: inventory.counts.map((v, i) =>
+      craftingGrid.cells.reduce(
+        (a, g) => a + (g && g.id === i && !options.freeMode ? g.count : 0),
+        v,
+      ),
+    ),
+    dur: inventory.usesLeft,
+    goal: goals.completed,
+    hot: inventory.hotbar.slice(),
     hp: P.hp,
-    night: P.night,
-    day,
+    night: dayCycle.nights,
+    day: dayCycle.time,
     p: [P.x, P.y, P.z, P.yaw, P.pitch],
   };
-  store.set('jellycraft.world', save);
+  writeStored(WORLD_KEY, save);
   saveDirty = false;
 }
 
 /* ---------- laço principal ---------- */
 if (save) {
-  for (const k in save.e) {
-    const m = new Map(),
-      a = save.e[k];
-    for (let i = 0; i < a.length; i += 2) m.set(a[i], a[i + 1]);
-    edits.set(k, m);
-  }
+  world.importEdits(save.e);
   if (save.inv) {
-    save.inv.forEach((v, i) => (inv[i] = v || 0));
+    save.inv.forEach((v, i) => (inventory.counts[i] = v || 0));
   }
   if (save.v === 4) {
-    goal = save.goal || 0;
-    dur = save.dur || {};
-    save.hot.forEach((v, i) => (HOT[i] = v));
+    goals.completed = save.goal || 0;
+    inventory.usesLeft = save.dur || {};
+    save.hot.forEach((v, i) => (inventory.hotbar[i] = v));
   } else {
-    [1, 2, 3, 5, 17, 18, 7, 8, 9, 10].forEach((v, i) => (HOT[i] = inv[v] > 0 ? v : 0));
-    for (let t = 0; t < (save.tool || 0); t++) give(24 + t);
+    [1, 2, 3, 5, 17, 18, 7, 8, 9, 10].forEach(
+      (v, i) => (inventory.hotbar[i] = inventory.counts[v] > 0 ? v : 0),
+    );
+    for (let t = 0; t < (save.tool || 0); t++) inventory.give(24 + t);
   }
   P.hp = save.hp || 20;
-  P.night = save.night || 0;
-  day = save.day || 0.12;
-  const ed = edits;
+  dayCycle.nights = save.night || 0;
+  dayCycle.time = save.day || 0.12;
   [P.x, P.y, P.z, P.yaw, P.pitch] = save.p;
-  edits = ed;
   if (![P.x, P.y, P.z].every(isFinite)) respawn();
   snapPose();
 } else {
-  HOT[9] = FRUIT;
+  inventory.hotbar[9] = FRUIT;
   respawn();
 }
 let last = performance.now(),
@@ -4271,16 +3727,16 @@ let last = performance.now(),
   saveT = 0,
   mobT = 0;
 function sim(dt) {
-  T += dt;
-  impacts = 0;
-  moveField(P.x, P.y + 1, P.z);
+  clock.advance(dt);
+  collision.startStep();
+  field.follow(P.x, P.y + 1, P.z);
   stepPlayer(dt);
   if (!P.rag) stepPose(dt);
   stepArm(dt);
   stepBodies(dt);
   stepGlobs(dt);
   stepGrav(dt);
-  stepField(dt);
+  field.step(dt);
 }
 function frame(now) {
   requestAnimationFrame(frame);
@@ -4290,13 +3746,13 @@ function frame(now) {
   fps += (1 / dt - fps) * 0.05;
   updateChunks(P.x, P.z, running ? 6 : 12);
   if (running) {
-    day = (day + dt / 480) % 1;
+    dayCycle.advance(dt);
     const n = Math.ceil(dt / 0.0168);
     for (let i = 0; i < n; i++) sim(dt / n);
     stepLife(dt);
     stepActions(dt);
     stepFlow(dt);
-    music.update(dayF);
+    music.update(dayCycle.daylight);
     mobT -= dt;
     if (mobT < 0) {
       mobT = 0.6;
@@ -4311,22 +3767,21 @@ function frame(now) {
     infoT -= dt;
     if (infoT < 0) {
       infoT = 0.3;
-      const h = Math.floor((day * 24 + 6) % 24);
       $('info').textContent =
-        `${Math.round(fps)} fps · ${dayF > 0.5 ? 'dia' : 'noite'}, ${h}h · x ${Math.floor(P.x)} y ${Math.floor(P.y)} z ${Math.floor(P.z)}` +
-        (goal < GOALS.length && !opt.inf ? `\nPróximo: ${GOALS[goal].text}` : '');
+        `${Math.round(fps)} fps · ${dayCycle.daylight > 0.5 ? 'dia' : 'noite'}, ${dayCycle.hour}h · x ${Math.floor(P.x)} y ${Math.floor(P.y)} z ${Math.floor(P.z)}` +
+        (goals.currentText && !options.freeMode ? `\nPróximo: ${goals.currentText}` : '');
       stats();
-      stepGoals();
+      goals.update();
     }
     const r = $('ring');
     r.setAttribute('opacity', mining > 0 && target && target.id !== BEDROCK ? 1 : 0);
     r.setAttribute('stroke-dashoffset', 94.3 * (1 - clamp(mining, 0, 1)));
   } else {
-    T += dt;
-    moveField(P.x, P.y + 1, P.z);
+    clock.advance(dt);
+    field.follow(P.x, P.y + 1, P.z);
     if (random() < dt * 1.2)
       poke(P.x + random(-8, 8), P.y + random(-2, 2), P.z + random(-8, 8), 0, -3, 0, 2, 3);
-    stepField(Math.min(dt, 0.0168));
+    field.step(Math.min(dt, 0.0168));
     if (!save && !tips) {
       P.yaw += dt * 0.05;
       P.pitch = -0.12;
@@ -4334,46 +3789,52 @@ function frame(now) {
   }
   render(dt);
 }
-hud();
+inventory.refresh();
 requestAnimationFrame(frame);
+Object.defineProperty(P, 'night', {
+  get: () => dayCycle.nights,
+  set: (nights) => {
+    dayCycle.nights = nights;
+  },
+});
 window.JellyCraft = {
   P,
   bodies,
-  keys,
-  opt,
-  inv: () => inv,
+  keys: input.keys,
+  opt: options.values,
+  inv: () => inventory.counts,
   falls,
   gq,
   settle,
-  treeAt,
+  treeAt: (x, z) => world.terrain.treeAt(x, z),
   treeQ,
   makeFoe,
   globs,
   FT,
   spawnFoes,
   pickFoe,
-  give,
-  match,
-  grid: () => grid,
-  dur: () => dur,
-  held,
-  goal: () => goal,
+  give: (id, quantity) => inventory.give(id, quantity),
+  match: () => craftingGrid.findRecipe(),
+  grid: () => craftingGrid.cells.map((cell) => cell && { id: cell.id, n: cell.count }),
+  dur: () => inventory.usesLeft,
+  held: () => inventory.heldTool,
+  goal: () => goals.completed,
   hurt,
   eat,
-  HOT,
-  biome,
-  topY,
-  getB,
-  setB,
+  HOT: inventory.hotbar,
+  biome: (x, z) => world.terrain.biomeAt(x, z),
+  topY: (x, z) => world.topBlockHeight(x, z),
+  getB: (x, y, z) => world.getBlock(x, y, z),
+  setB: (x, y, z, id) => world.setBlock(x, y, z, id),
   poke,
   startRag,
   endRag,
   explode,
   RX,
-  D,
-  V,
-  frameInfo: () => ({ fps, chunks: chunks.size }),
-  setDay: (d) => (day = d),
+  D: field.displacement,
+  V: field.velocity,
+  frameInfo: () => ({ fps, chunks: world.chunks.size }),
+  setDay: (time) => (dayCycle.time = time),
   Body,
   sim,
 };
