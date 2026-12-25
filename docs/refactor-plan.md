@@ -8,13 +8,13 @@ Goal: turn the single 115 KB `index.html` into small ES modules with clear owner
 
 Measured on commit `73c9876`:
 
-| Finding | Value |
-|---|---|
-| Top-level names sharing one scope | 365 |
-| `let` globals reassigned from a different section than the one declaring them | 20 |
-| Pairs of sections that depend on each other in both directions | 14 |
-| Lines longer than 200 characters (longest 539) | 116 |
-| Largest functions | `foeAI`, `render`, `drawFoe`, `stepPlayer`, `meshChunk` |
+| Finding                                                                       | Value                                                   |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Top-level names sharing one scope                                             | 365                                                     |
+| `let` globals reassigned from a different section than the one declaring them | 20                                                      |
+| Pairs of sections that depend on each other in both directions                | 14                                                      |
+| Lines longer than 200 characters (longest 539)                                | 116                                                     |
+| Largest functions                                                             | `foeAI`, `render`, `drawFoe`, `stepPlayer`, `meshChunk` |
 
 The sections are already marked by comments, but they can't simply be cut into files. An ES module can't assign to a variable it imported, so each of these 20 globals needs an owner first:
 
@@ -23,33 +23,36 @@ The sections are already marked by comments, but they can't simply be cut into f
 ### Main problems, by principle
 
 **Single responsibility**
+
 - `setB` writes a block, records the edit, marks the save dirty, invalidates meshes, updates the jelly field, starts water flow and wakes gravity.
 - `hurt` changes health, applies knockback, plays a sound, edits the DOM and shows a toast.
 - `stepBodies` handles AI dispatch, despawning, fuses, item pickup, player bouncing, body collisions and particles.
 - `P` mixes position, ragdoll, camera, survival and night-progress state.
 
 **Open/closed**
+
 - Adding one enemy means editing `FT`, `foeAI`, `drawFoe`, `mobDie`, `pickFoe` and the `ft==='golem'` special cases in the combat, grab and boss-bar code.
 - Adding one block means editing `B`, `KIND`, `NEED`, `GROUND`, the `opaque`/`solid` loop, the light seeding in `meshChunk`, the shader, `ico` and three drawing functions.
 
 **Dependency inversion**
+
 - Physics and survival code call the DOM, audio and toasts directly, so no rule can be tested without a page.
 
 **DRY**
 
-| Duplicated knowledge | Where | Single source |
-|---|---|---|
-| Block index `y*256+(z&15)*16+(x&15)` | 5 exact copies, plus variants | `world/coords.js` |
-| Neighbour offset lists | gravity, water flow, `sideOut`, `endRag` | `world/coords.js` |
-| "For each of the 8 body corners" loops | 18 loops over 8, 10 over 24 | `SoftBody` methods: `addVelocity`, `kick`, `kickTop` |
-| Grass cap and barrel stripe on loose blocks | held block, falling block, soft body | `render/models/block-model.js` |
-| Idle wobble formula | JS `ambient` and GLSL `disp` | constants injected into the shader |
-| Leaf and moss tint | JS `fallCol` and GLSL | constants injected into the shader |
-| Shadow map size 1536 | `SHN` and a literal in GLSL | injected constant |
-| Block ids | JS constants and bare `vB==11u` in GLSL | generated `#define`s |
-| Tool type and tier from `(id-24)/3`, `(id-24)%3` | inventory, HUD, icons, actions | `content/tools.js` |
-| `!opt.inf` inventory checks | throughout crafting, placing and throwing | `Inventory.consume()` / `has()` |
-| "Create a drop, kick it, push it" | breaking, deaths, explosions | `entities.spawnDrop()` |
+| Duplicated knowledge                             | Where                                     | Single source                                        |
+| ------------------------------------------------ | ----------------------------------------- | ---------------------------------------------------- |
+| Block index `y*256+(z&15)*16+(x&15)`             | 5 exact copies, plus variants             | `world/coords.js`                                    |
+| Neighbour offset lists                           | gravity, water flow, `sideOut`, `endRag`  | `world/coords.js`                                    |
+| "For each of the 8 body corners" loops           | 18 loops over 8, 10 over 24               | `SoftBody` methods: `addVelocity`, `kick`, `kickTop` |
+| Grass cap and barrel stripe on loose blocks      | held block, falling block, soft body      | `render/models/block-model.js`                       |
+| Idle wobble formula                              | JS `ambient` and GLSL `disp`              | constants injected into the shader                   |
+| Leaf and moss tint                               | JS `fallCol` and GLSL                     | constants injected into the shader                   |
+| Shadow map size 1536                             | `SHN` and a literal in GLSL               | injected constant                                    |
+| Block ids                                        | JS constants and bare `vB==11u` in GLSL   | generated `#define`s                                 |
+| Tool type and tier from `(id-24)/3`, `(id-24)%3` | inventory, HUD, icons, actions            | `content/tools.js`                                   |
+| `!opt.inf` inventory checks                      | throughout crafting, placing and throwing | `Inventory.consume()` / `has()`                      |
+| "Create a drop, kick it, push it"                | breaking, deaths, explosions              | `entities.spawnDrop()`                               |
 
 **Naming.** The block constants come from an older candy theme and no longer match the game: `MORANGO` (strawberry) is moss, `UVA` (grape) is basalt, `CALDA` (syrup) is water. They get renamed to what they are.
 
@@ -111,7 +114,9 @@ export const golem = {
   stats: { hp: 40, size: 2.2, taper: 0.16, contactDamage: 4, color: '#4d5a74' },
   traits: { grabbable: false, knockback: 0.12, sunDamage: 2.5, boss: true },
   loot: () => [AMBER, AMBER, CRYSTAL, CRYSTAL, CRYSTAL, FRUIT, FRUIT],
-  update(foe, ctx, dt) { /* … */ },
+  update(foe, ctx, dt) {
+    /* … */
+  },
 };
 ```
 
@@ -139,6 +144,7 @@ Traits replace every `ft==='golem'` check. The matching model lives in `render/m
 Each phase leaves the game playable, passes the regression tests and lands as its own commit or PR. Code moved in a phase gets its comments in that same phase (section 7), and its tests too (section 5), so nothing is left for the end.
 
 ### Phase 0: Safety net
+
 - Keep a frozen copy of the original in `tests/baseline/index.html`.
 - Run the baseline and the new version in the same headless Chromium with a seeded `Math.random`, a fake clock and a fake audio device that records calls. Require exact equality of simulation state, canvas pixels, visible interface, sound calls and saved data.
 - Prove the comparison works: change one value on purpose, such as gravity, and confirm it fails.
@@ -148,13 +154,14 @@ Each phase leaves the game playable, passes the regression tests and lands as it
 - Set up CI (section 5) with the lint, comparison and browser jobs, and confirm it fails on a deliberately broken pull request.
 - Record the baseline's frame time.
 
-*Feasibility checked:* two runs of the current game gave identical state hashes for walking, ragdoll, enemies and an explosion, and identical pixels after 60 gameplay frames. Comparing sound calls, interface and saved data still has to be built.
+_Feasibility checked:_ two runs of the current game gave identical state hashes for walking, ragdoll, enemies and an explosion, and identical pixels after 60 gameplay frames. Comparing sound calls, interface and saved data still has to be built.
 
-*Limit:* the tests prove equality only for the scenarios they cover. Each phase also gets a short manual play session, including pointer lock and real audio, which headless tests can't judge.
+_Limit:_ the tests prove equality only for the scenarios they cover. Each phase also gets a short manual play session, including pointer lock and real audio, which headless tests can't judge.
 
 **Done when** the baseline matches itself in every scenario, passes the browser tests, and a deliberate change is caught.
 
 ### Phase 1: Separate files, no logic changes
+
 - Move the markup, CSS and script to `src/index.html`, `src/style.css` and `src/main.js`.
 - Add `npm run build`, which bundles them back into a single root `index.html`, and a check that the committed file is up to date. Add that check to CI.
 - Format with Prettier and confirm the syntax tree is unchanged.
@@ -163,6 +170,7 @@ Each phase leaves the game playable, passes the regression tests and lands as it
 **Done when** `src/index.html` holds only markup and the built `index.html` matches the baseline.
 
 ### Phase 2: Leaves
+
 - Extract `core/`, `content/`, the shaders, `ui/icons.js` and `audio/`. Audio receives volume and daylight as inputs.
 - Rename the block constants. Build the block and tool tables.
 - Inject shared constants into the shaders.
@@ -171,24 +179,26 @@ Each phase leaves the game playable, passes the regression tests and lands as it
 **Done when** these modules import nothing but each other.
 
 ### Phase 3: Give state an owner
+
 Still mostly inside `main.js`, replace the 20 shared globals. Each owner gets unit tests as it is created:
 
-| Owner | Takes over |
-|---|---|
-| `World` | `seed`, `edits`, `lastK` |
-| `Inventory` | `inv`, `dur`, `HOT`, `sel` |
-| `Input` | `keys`, `mouseL`, `mouseR` |
-| `Interaction` | `mining`, `grab`, `hitT` |
-| `Camera` | `cam`, `shake` |
-| `DayCycle`, `Goals` | `day`, `goal` |
-| `JellyField` | `fieldAwake` |
-| `PointCollision` | `impacts` |
-| `GameClock` | `T` |
-| `SaveGame` | `save`, `saveDirty` |
+| Owner               | Takes over                 |
+| ------------------- | -------------------------- |
+| `World`             | `seed`, `edits`, `lastK`   |
+| `Inventory`         | `inv`, `dur`, `HOT`, `sel` |
+| `Input`             | `keys`, `mouseL`, `mouseR` |
+| `Interaction`       | `mining`, `grab`, `hitT`   |
+| `Camera`            | `cam`, `shake`             |
+| `DayCycle`, `Goals` | `day`, `goal`              |
+| `JellyField`        | `fieldAwake`               |
+| `PointCollision`    | `impacts`                  |
+| `GameClock`         | `T`                        |
+| `SaveGame`          | `save`, `saveDirty`        |
 
 **Done when** no section assigns another section's variable. This is the step that makes the rest possible.
 
 ### Phase 4: World and physics
+
 - Extract `world/` and `physics/`. Split `setB` with the `block:changed` event.
 - Separate the CPU part of `meshChunk` from the GPU upload.
 - Add unit tests for both folders, and the first integration tests: gravity, water, explosions and jelly together.
@@ -196,6 +206,7 @@ Still mostly inside `main.js`, replace the 20 shared globals. Each owner gets un
 **Done when** both folders run in Node without a DOM.
 
 ### Phase 5: Player and creatures
+
 - Split `foeAI` into six enemy files plus the shared update.
 - Split `stepBodies` into despawn, fuse, pickup, player contact and body collision steps, in the current order.
 - Split `P` by responsibility, and move DOM and audio calls behind events.
@@ -204,6 +215,7 @@ Still mostly inside `main.js`, replace the 20 shared globals. Each owner gets un
 **Done when** the simulation has no reference to `document`, WebGL or audio.
 
 ### Phase 6: Rendering and interface
+
 - Split `render` into shadow, sky, terrain, entity, outline, water and first-person passes.
 - Move enemy drawing to one model per enemy, and share the block model.
 - Split the HUD, bag and menu, and cache DOM lookups once.
@@ -212,6 +224,7 @@ Still mostly inside `main.js`, replace the 20 shared globals. Each owner gets un
 **Done when** each pass and screen has its own file.
 
 ### Phase 7: Finish
+
 - Reduce `main.js` to wiring, and move the frame logic to `game-loop.js`.
 - Share the new-world setup between first start and "Novo mundo", keeping today's differences between them.
 - Extend the lint rules (dependency rule, no cycles, comments) from the extracted folders to all of `src/`.
@@ -222,40 +235,41 @@ Still mostly inside `main.js`, replace the 20 shared globals. Each owner gets un
 
 ## 5. Tests
 
-| Kind | Question it answers | Runs in |
-|---|---|---|
-| Comparison | Is the game identical to the original? | Headless Chromium |
-| Unit | Does each piece follow its rule? | Node |
-| Integration | Do the simulation pieces work together? | Node |
-| Browser | Do menus, input and saving work for a player? | Headless Chromium |
-| Structure and build | Is the code still well organised, and does the final file work? | Node and Chromium |
-| Performance | Is it still as fast? | Chromium on a real GPU |
+| Kind                | Question it answers                                             | Runs in                |
+| ------------------- | --------------------------------------------------------------- | ---------------------- |
+| Comparison          | Is the game identical to the original?                          | Headless Chromium      |
+| Unit                | Does each piece follow its rule?                                | Node                   |
+| Integration         | Do the simulation pieces work together?                         | Node                   |
+| Browser             | Do menus, input and saving work for a player?                   | Headless Chromium      |
+| Structure and build | Is the code still well organised, and does the final file work? | Node and Chromium      |
+| Performance         | Is it still as fast?                                            | Chromium on a real GPU |
 
-The comparison tests enforce the hard rule. The others point to *where* something broke, and protect the game after the refactor ends.
+The comparison tests enforce the hard rule. The others point to _where_ something broke, and protect the game after the refactor ends.
 
 **Tools:** Node's built-in test runner, so unit tests need no extra package, and Playwright for the browser.
 
 ### Unit tests
 
-| Area | What to check |
-|---|---|
-| `core/` | Vector, rotation and matrix maths; event listeners called in order |
-| `content/` | Unique ids, every recipe uses known items, tool type and tier |
-| `world/` | Same seed gives the same terrain and trees; negative coordinates and chunk borders; an edit survives a chunk being unloaded |
-| `world/falling-blocks` | The three gravity modes, stacks falling together, leaves dropping only when no trunk is left |
-| `world/water-flow` | Fills gaps below sea level and never above it |
-| `physics/` | Moving points stop at solid blocks; jelly settles back to rest; soft bodies regain their shape; ray hits the right block and face |
-| `inventory/` | Adding, consuming, tool wear and breaking, hotbar slots |
-| `inventory/crafting-grid` | Every recipe, mirrored and in any position; wrong shapes rejected; items returned on close |
-| `player/` | Damage, the brief protection after a hit, drowning, healing, fall damage, death and respawn |
-| `entities/foes/` | One file per enemy: when it attacks, its states, its loot, damage from sunlight |
-| `progress/` | Goals complete in order; surviving a night is counted once |
-| `render/` | Mesh faces hidden between solid blocks, light spreading, chunks outside the view skipped |
-| `save/` | Save then load gives the same world; pre-v4 saves convert as they do today; a save that isn't valid JSON starts a new world |
+| Area                      | What to check                                                                                                                     |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `core/`                   | Vector, rotation and matrix maths; event listeners called in order                                                                |
+| `content/`                | Unique ids, every recipe uses known items, tool type and tier                                                                     |
+| `world/`                  | Same seed gives the same terrain and trees; negative coordinates and chunk borders; an edit survives a chunk being unloaded       |
+| `world/falling-blocks`    | The three gravity modes, stacks falling together, leaves dropping only when no trunk is left                                      |
+| `world/water-flow`        | Fills gaps below sea level and never above it                                                                                     |
+| `physics/`                | Moving points stop at solid blocks; jelly settles back to rest; soft bodies regain their shape; ray hits the right block and face |
+| `inventory/`              | Adding, consuming, tool wear and breaking, hotbar slots                                                                           |
+| `inventory/crafting-grid` | Every recipe, mirrored and in any position; wrong shapes rejected; items returned on close                                        |
+| `player/`                 | Damage, the brief protection after a hit, drowning, healing, fall damage, death and respawn                                       |
+| `entities/foes/`          | One file per enemy: when it attacks, its states, its loot, damage from sunlight                                                   |
+| `progress/`               | Goals complete in order; surviving a night is counted once                                                                        |
+| `render/`                 | Mesh faces hidden between solid blocks, light spreading, chunks outside the view skipped                                          |
+| `save/`                   | Save then load gives the same world; pre-v4 saves convert as they do today; a save that isn't valid JSON starts a new world       |
 
 ### Integration tests
 
 Run the simulation without a page for a few seconds of game time:
+
 - Cut a tree: trunk breaks, leaves fall, items drop and are collected.
 - Light a barrel next to others: chain explosion, blocks fall, player is thrown.
 - Mine, craft a workbench, make a pickaxe and collect basalt.
@@ -282,12 +296,12 @@ Run the simulation without a page for a few seconds of game time:
 
 GitHub Actions runs on every pull request and on every push to `main`. The jobs run in parallel:
 
-| Job | Steps | Added in |
-|---|---|---|
-| **Quality** | Lint, formatting, then unit and integration tests | Phase 0 (lint), 2 (unit), 4 (integration) |
-| **Build** | Build from `src/`, then fail if the result differs from the committed `index.html` | Phase 1 |
-| **Comparison** | Original and new game side by side in headless Chromium, on the same runner | Phase 0 |
-| **Browser** | Menus, input, saving, and opening the file through `file://` | Phase 0 |
+| Job            | Steps                                                                              | Added in                                  |
+| -------------- | ---------------------------------------------------------------------------------- | ----------------------------------------- |
+| **Quality**    | Lint, formatting, then unit and integration tests                                  | Phase 0 (lint), 2 (unit), 4 (integration) |
+| **Build**      | Build from `src/`, then fail if the result differs from the committed `index.html` | Phase 1                                   |
+| **Comparison** | Original and new game side by side in headless Chromium, on the same runner        | Phase 0                                   |
+| **Browser**    | Menus, input, saving, and opening the file through `file://`                       | Phase 0                                   |
 
 - **Merging:** all jobs must pass. The repository owner has to turn this on once, in GitHub's branch protection settings for `main`.
 - **Frozen original:** CI checks the fingerprint of `tests/baseline/index.html`, so the original can't be edited unnoticed to make a failing comparison pass.
@@ -300,14 +314,14 @@ GitHub Actions runs on every pull request and on every push to `main`. The jobs 
 
 The same commands work locally, so a failure can be reproduced without CI:
 
-| Command | Runs |
-|---|---|
-| `npm run lint` | Lint and formatting |
-| `npm test` | Unit and integration tests |
-| `npm run test:compare` | Comparison with the original |
-| `npm run test:browser` | Browser tests |
-| `npm run build` | Generates the root `index.html` |
-| `npm run check` | Everything CI runs |
+| Command                | Runs                            |
+| ---------------------- | ------------------------------- |
+| `npm run lint`         | Lint and formatting             |
+| `npm test`             | Unit and integration tests      |
+| `npm run test:compare` | Comparison with the original    |
+| `npm run test:browser` | Browser tests                   |
+| `npm run build`        | Generates the root `index.html` |
+| `npm run check`        | Everything CI runs              |
 
 ### Rules
 
@@ -320,15 +334,15 @@ The same commands work locally, so a failure can be reproduced without CI:
 
 ## 6. Risks
 
-| Risk | Mitigation |
-|---|---|
-| Reordered `Math.random()` calls break the comparison | Move code before reshaping it; use synchronous events |
-| Slower frames from extra abstraction | Hot paths stay plain; measure in phases 4, 6 and 7 |
-| A scenario the tests don't cover changes unnoticed | Add the scenario before touching that code; manual play session per phase |
-| Comparison passes locally but fails in CI | Both versions always run on the same machine; no stored images |
-| Old saves stop loading | Save fixtures in phase 0 |
-| Circular imports | Phase 3 before splitting; lint rule |
-| Over-engineering | No framework, no dependency-injection library, no class where a function will do |
+| Risk                                                 | Mitigation                                                                       |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Reordered `Math.random()` calls break the comparison | Move code before reshaping it; use synchronous events                            |
+| Slower frames from extra abstraction                 | Hot paths stay plain; measure in phases 4, 6 and 7                               |
+| A scenario the tests don't cover changes unnoticed   | Add the scenario before touching that code; manual play session per phase        |
+| Comparison passes locally but fails in CI            | Both versions always run on the same machine; no stored images                   |
+| Old saves stop loading                               | Save fixtures in phase 0                                                         |
+| Circular imports                                     | Phase 3 before splitting; lint rule                                              |
+| Over-engineering                                     | No framework, no dependency-injection library, no class where a function will do |
 
 ## 7. Conventions
 
@@ -353,10 +367,14 @@ Every file, class and function gets a short comment in simple Portuguese that so
  * Solta as folhas de uma árvore quando o tronco dela acaba.
  * Folhas que também pertencem a uma árvore vizinha ainda de pé ficam no lugar.
  */
-function dropCanopy(x, z) { /* … */ }
+function dropCanopy(x, z) {
+  /* … */
+}
 
 /** Empurra a gelatina em volta de um ponto; quanto mais longe, mais fraco. */
-function poke(position, force, radius) { /* … */ }
+function poke(position, force, radius) {
+  /* … */
+}
 ```
 
 ESLint requires a comment on every named function and class. Whether it is clear is checked in review.

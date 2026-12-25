@@ -12,23 +12,23 @@ Baixe o projeto, abra o arquivo `index.html` no navegador e clique em **Jogar**.
 
 ## Controles
 
-| Ação | Tecla |
-|---|---|
-| Andar | `W` `A` `S` `D` ou setas |
-| Olhar | Mouse |
-| Pular (segure para quicar) | `Espaço` |
-| Correr | `Shift` |
-| Agachar | `C` |
-| Quebrar ou bater | Clique esquerdo |
-| Colocar bloco ou agarrar | Clique direito |
-| Arremessar bloco | `Q` |
-| Escolher item | `1` a `0` ou roda do mouse |
-| Mochila e montagem | `E` |
-| Comer fruta | `F` |
-| Virar gelatina mole | `R` |
-| Mudar câmera | `V` |
-| Voar (modo livre) | `Espaço` duas vezes |
-| Pausar | `Esc` |
+| Ação                       | Tecla                      |
+| -------------------------- | -------------------------- |
+| Andar                      | `W` `A` `S` `D` ou setas   |
+| Olhar                      | Mouse                      |
+| Pular (segure para quicar) | `Espaço`                   |
+| Correr                     | `Shift`                    |
+| Agachar                    | `C`                        |
+| Quebrar ou bater           | Clique esquerdo            |
+| Colocar bloco ou agarrar   | Clique direito             |
+| Arremessar bloco           | `Q`                        |
+| Escolher item              | `1` a `0` ou roda do mouse |
+| Mochila e montagem         | `E`                        |
+| Comer fruta                | `F`                        |
+| Virar gelatina mole        | `R`                        |
+| Mudar câmera               | `V`                        |
+| Voar (modo livre)          | `Espaço` duas vezes        |
+| Pausar                     | `Esc`                      |
 
 ## Progresso
 

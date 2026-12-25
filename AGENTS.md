@@ -9,7 +9,7 @@ A Minecraft-like browser game where everything wobbles like jelly. Plain JavaScr
 ## Current state
 
 - The whole game is in `index.html`: CSS, markup, then one script.
-- There is no build, package manager, linter, test suite or CI yet.
+- There is no build step yet.
 - `docs/refactor-plan.md` describes the planned split into modules. Read it before any structural change, follow its phases in order, and update this file when a phase changes the layout or commands.
 
 ## Run
@@ -18,34 +18,44 @@ Open `index.html` in a browser with WebGL2. No server or install is needed, and 
 
 ## Test
 
-Until the automated tests from phase 0 exist, check changes by playing: walk, jump, mine, place, craft, go ragdoll (`R`), fight, then save and reload.
+Run `npm ci` once, plus `npx playwright install --only-shell chromium`. Then:
+
+| Command                | Runs                                                                                             |
+| ---------------------- | ------------------------------------------------------------------------------------------------ |
+| `npm run lint`         | Lint and formatting                                                                              |
+| `npm run test:compare` | The game against the frozen original in `tests/baseline/`, with exact equality (about 2 minutes) |
+| `npm run test:browser` | Menus, keys, options, saving                                                                     |
+| `npm run check`        | Everything CI runs                                                                               |
+| `npm run perf`         | Time per frame against the original                                                              |
+
+`SHARD=1/4 npm run test:compare` runs a quarter of the comparison. If a comparison fails, `test-results/` has the original image, the new image and their difference. Never edit `tests/baseline/`.
 
 `window.JellyCraft` exposes game state and helpers in the browser console, such as `P` (player), `sim(dt)`, `getB`, `setB`, `makeFoe` and `setDay`. Keep it working.
 
-Section 5 of `docs/refactor-plan.md` defines the planned tests, commands and CI. Once they exist, run `npm run check` before opening a pull request. Code moved into a module gets its tests in the same change, and expected values come from the original game, not from the new code.
+Section 5 of `docs/refactor-plan.md` defines the planned tests, commands and CI. Run `npm run check` before pushing. Code moved into a module gets its tests in the same change, and expected values come from the original game, not from the new code.
 
-For repeatable runs, replace `Math.random` with a seeded version and control `performance.now` and `requestAnimationFrame` before the page loads.
+`tests/support/page-driver.js` makes runs repeatable: it controls random numbers, the clock and sound.
 
 ## Code map
 
 The script in `index.html` is divided by `/* ---------- … ---------- */` comments, in this order:
 
-| Section | Contents |
-|---|---|
-| `blocos` | Blocks, tools, recipes |
-| `opções e salvamento` | Options, inventory, saved state |
-| `ruído`, `mundo` | Terrain generation, chunks, `getB` and `setB` |
-| `gravidade dos blocos` | Falling blocks, tree canopies, water flow |
-| `campo de gelatina` | The spring grid that makes terrain wobble |
-| `WebGL`, `construção da malha dos chunks` | Shaders, textures, chunk meshes and light |
-| `som` | Sound effects and music |
-| `física de pontos e corpos moles` | Collision, soft bodies, critters, explosions |
-| `jogador + ragdoll` | Movement, pose, ragdoll |
-| `sobrevivência` | Health, goals, enemies |
-| `mirar, quebrar, colocar` | Aiming, mining, placing, throwing |
-| `matrizes e desenho` | Camera, models, sky, `render` |
-| `interface` | HUD, bag, crafting, menu, input, saving |
-| `laço principal` | Save loading and the frame loop |
+| Section                                   | Contents                                      |
+| ----------------------------------------- | --------------------------------------------- |
+| `blocos`                                  | Blocks, tools, recipes                        |
+| `opções e salvamento`                     | Options, inventory, saved state               |
+| `ruído`, `mundo`                          | Terrain generation, chunks, `getB` and `setB` |
+| `gravidade dos blocos`                    | Falling blocks, tree canopies, water flow     |
+| `campo de gelatina`                       | The spring grid that makes terrain wobble     |
+| `WebGL`, `construção da malha dos chunks` | Shaders, textures, chunk meshes and light     |
+| `som`                                     | Sound effects and music                       |
+| `física de pontos e corpos moles`         | Collision, soft bodies, critters, explosions  |
+| `jogador + ragdoll`                       | Movement, pose, ragdoll                       |
+| `sobrevivência`                           | Health, goals, enemies                        |
+| `mirar, quebrar, colocar`                 | Aiming, mining, placing, throwing             |
+| `matrizes e desenho`                      | Camera, models, sky, `render`                 |
+| `interface`                               | HUD, bag, crafting, menu, input, saving       |
+| `laço principal`                          | Save loading and the frame loop               |
 
 Block constants use names from an older candy theme. `MORANGO` is moss, `UVA` is basalt and `CALDA` is water. The `B` table has the names players see.
 
