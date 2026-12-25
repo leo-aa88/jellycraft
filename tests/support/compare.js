@@ -1,6 +1,7 @@
 /** Roda a mesma partida no jogo original e no atual e aponta a primeira diferença. */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { CURRENT_URL, openGame, ORIGINAL_URL, reloadGame, RESULTS_DIR } from './browser.js';
+import { rememberOriginal } from './original-results.js';
 
 /** Joga um cenário inteiro em uma das versões e devolve tudo o que foi anotado. */
 async function playScenario(browser, scenario, url) {
@@ -101,7 +102,7 @@ export async function compareScenario(
   keepImages = true,
 ) {
   const [original, current] = await Promise.all([
-    playScenario(browser, scenario, ORIGINAL_URL),
+    rememberOriginal(browser, scenario, () => playScenario(browser, scenario, ORIGINAL_URL)),
     playScenario(browser, scenario, currentUrl),
   ]);
   for (const [index, record] of original.records.entries()) {

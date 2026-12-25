@@ -18,3 +18,7 @@ export const normalize = (a) => {
 
 /** Caminho que vai de `b` até `a`. */
 export const subtract = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+/** Diz se um ponto está a menos de uma distância de alguém, que tem posição em `x`, `y` e `z`. */
+export const isNear = (point, someone, distance) =>
+  Math.hypot(point[0] - someone.x, point[1] - someone.y, point[2] - someone.z) < distance;

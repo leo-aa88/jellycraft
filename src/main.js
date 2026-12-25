@@ -1,3 +1,11 @@
+import { addAliases } from './debug/aliases.js';
+import { Particles } from './physics/particles.js';
+import { castRay } from './physics/raycast.js';
+import { SoftBody } from './physics/soft-body.js';
+import { SoftBodyPhysics } from './physics/soft-body-physics.js';
+import { ChunkMesher, MAX_OPAQUE_FACES } from './render/chunk-mesher.js';
+import { FallingBlocks, FallingColumn } from './world/falling-blocks.js';
+import { WaterFlow } from './world/water-flow.js';
 import { GameClock } from './core/game-clock.js';
 import { Events } from './core/events.js';
 import { InputState } from './input/input-state.js';
@@ -10,17 +18,13 @@ import { GoalTracker } from './progress/goals.js';
 import { Options } from './save/options.js';
 import { readStored, writeStored } from './save/storage.js';
 import { SEA_LEVEL, WORLD_HEIGHT } from './world/coords.js';
-import { isInsideCrown } from './world/terrain.js';
 import { World } from './world/world.js';
 import { Music } from './audio/music.js';
 import { createSoundEffects } from './audio/sound-effects.js';
 import { Synth } from './audio/synth.js';
 import {
   BLOCKS,
-  GROUND,
   isOre,
-  LIGHT,
-  OPAQUE,
   SOLID,
   MOSS,
   CLAY,
@@ -44,7 +48,7 @@ import { isTool, maxUses, pickaxeNameForTier } from './content/tools.js';
 import { hexToLinear, mixColor } from './core/color.js';
 import { multiplyMatrices, perspectiveMatrix, viewMatrix, viewPlanes } from './core/mat4.js';
 import { clamp, lerp, random, smoothstep } from './core/math.js';
-import { multiplyRotations, normalizeRotation, rotate } from './core/quat.js';
+import { rotate } from './core/quat.js';
 import { cross, dot, normalize, subtract } from './core/vec3.js';
 import { FIELD_SIZE, GRAVITY } from './physics/constants.js';
 import { tintedBlockColor } from './render/block-tints.js';
@@ -74,15 +78,20 @@ const craftingGrid = new CraftingGrid(inventory, options, events);
 const dayCycle = new DayCycle();
 const goals = new GoalTracker(inventory, craftingGrid, dayCycle, events);
 const input = new InputState();
+const particles = new Particles(collision);
+const softBodies = new SoftBodyPhysics({ world, field, collision, options, events });
+const fallingBlocks = new FallingBlocks(world, options, events);
+const waterFlow = new WaterFlow(world);
+const mesher = new ChunkMesher(world);
 const poke = (x, y, z, fx, fy, fz, burst, radius) =>
   field.push([x, y, z], [fx, fy, fz], radius, burst);
 
-events.on('trunk:lost', ({ x, z, delay }) => treeQ.push([x, z, delay]));
+events.on('trunk:lost', (trunk) => fallingBlocks.trunkLost(trunk));
 // a ordem destas reações faz parte do jogo: malha, gelatina, água, gravidade
 events.on('block:changed', ({ x, z }) => markForMeshing(x, z));
 events.on('block:changed', ({ x, y, z }) => field.refreshBlock(x, y, z));
-events.on('block:changed', startFlow);
-events.on('block:changed', ({ x, y, z }) => wake(x, y, z));
+events.on('block:changed', (change) => waterFlow.blockChanged(change));
+events.on('block:changed', (change) => fallingBlocks.blockChanged(change));
 events.on('progress:changed', () => (saveDirty = true));
 events.on('inventory:changed', drawHud);
 events.on('tool:broken', ({ id }) => {
@@ -110,21 +119,6 @@ function markForMeshing(x, z) {
         n.meshNow = true;
     }
 }
-/** Se tiraram um bloco ao lado da água, ela escorre para lá. */
-function startFlow({ x, y, z, id }) {
-  if (id !== 0) return;
-  for (const [a, b, d] of [
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-    [0, 1, 0],
-  ])
-    if (world.getBlock(x + a, y + b, z + d) === WATER) {
-      flow.push([x, y, z, 0.12]);
-      break;
-    }
-}
 /* ============================ JELLY CRAFT ============================
    Tudo em um arquivo, sem bibliotecas. WebGL2 + física de corpo mole:
    - o terreno é uma malha de massas e molas (campo de deslocamento 3D)
@@ -144,171 +138,13 @@ const $ = (id) => document.getElementById(id);
 
 /* ---------- gravidade dos blocos ----------
    grav 1: sem bloco embaixo, cai.  2: aguenta até 3 blocos de vão para o lado.  0: desligada */
-const falls = [],
-  gq = new Map();
-let quiet = false;
-function qg(x, y, z) {
-  if (y < 1 || y >= WORLD_HEIGHT) return;
-  const k = x + ',' + y + ',' + z;
-  if (!gq.has(k)) gq.set(k, [x, y, z, 0.09]);
-}
-function wake(x, y, z) {
-  if (!options.blockGravity) return;
-  qg(x, y, z);
-  qg(x, y + 1, z);
-  for (const [a, c] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ]) {
-    const n = world.getBlock(x + a, y, z + c);
-    if (SOLID[n] && !GROUND[n]) qg(x + a, y, z + c);
-  }
-}
-function held3(x, y, z) {
-  let f = [[x, z]];
-  const seen = new Set([x + ',' + z]);
-  for (let d = 0; d <= 3; d++) {
-    const n = [];
-    for (const [a, c] of f) {
-      if (world.isSolid(a, y - 1, c)) return true;
-      for (const [i, j] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ]) {
-        const X = a + i,
-          Z = c + j,
-          k = X + ',' + Z;
-        if (!seen.has(k) && world.isSolid(X, y, Z)) {
-          seen.add(k);
-          n.push([X, Z]);
-        }
-      }
-    }
-    f = n;
-  }
-  return false;
-}
 
-const loose = (x, y, z) => {
-  const id = world.getBlock(x, y, z);
-  return (
-    SOLID[id] &&
-    id !== BEDROCK &&
-    !(id === LEAF && world.isUntouched(x, y, z)) &&
-    !world.isSolid(x, y - 1, z) &&
-    (options.blockGravity !== 2 || !held3(x, y, z))
-  );
-};
 /* quando o último pedaço do tronco some, a copa se solta */
-const treeQ = [];
-function trunkLeft(x, z, t) {
-  for (let y = 1; y <= t.h + t.th; y++) if (world.getBlock(x, y, z) === LOG) return true;
-  return falls.some((f) => f.x === x && f.z === z && f.ids.includes(LOG));
-}
 
-function dropCanopy(x, z) {
-  const t = world.terrain.treeAt(x, z);
-  if (!t || trunkLeft(x, z, t)) return;
-  const alive = [];
-  for (let a = -6; a <= 6; a++)
-    for (let b = -6; b <= 6; b++) {
-      if (!a && !b) continue;
-      const o = world.terrain.treeAt(x + a, z + b);
-      if (o && trunkLeft(x + a, z + b, o)) alive.push([a, b, o]);
-    }
-  for (let dy = -3; dy <= 3; dy++)
-    for (let dz = -3; dz <= 3; dz++)
-      for (let dx = -3; dx <= 3; dx++) {
-        const X = x + dx,
-          Y = t.cy + dy,
-          Z = z + dz;
-        if (
-          Y >= WORLD_HEIGHT ||
-          !isInsideCrown(t, dx, dy, dz) ||
-          world.getBlock(X, Y, Z) !== LEAF ||
-          !world.isUntouched(X, Y, Z) ||
-          alive.some(([a, b, o]) => isInsideCrown(o, dx - a, Y - o.cy, dz - b))
-        )
-          continue; // folha dividida com árvore viva fica
-        world.rememberBlock(X, Y, Z, LEAF); // vira folha solta
-        gq.set(X + ',' + Y + ',' + Z, [
-          X,
-          Y,
-          Z,
-          quiet ? 0 : 0.05 + world.noise.at2(X, Z, 77) * 0.9,
-        ]);
-      }
-}
-function stepGrav(dt) {
-  for (let n = treeQ.length; n--;) {
-    const q = treeQ.shift();
-    if ((q[2] -= dt) > 0) treeQ.push(q);
-    else if (options.blockGravity) dropCanopy(q[0], q[1]);
-  }
-  if (gq.size) {
-    const due = [];
-    for (const [k, q] of gq)
-      if ((q[3] -= dt) <= 0) {
-        due.push(q);
-        gq.delete(k);
-      }
-    due.sort((a, b) => a[1] - b[1]);
-    for (const [x, y, z] of due) {
-      if (!options.blockGravity || !loose(x, y, z)) continue;
-      const ids = [];
-      let Y = y;
-      do {
-        ids.push(world.getBlock(x, Y, z));
-        world.setBlock(x, Y, z, 0);
-        Y++;
-      } while (Y < WORLD_HEIGHT && loose(x, Y, z));
-      falls.push({ x, z, y, v: 0, ids, hit: false });
-    }
-  }
-  for (let k = falls.length - 1; k >= 0; k--) {
-    const f = falls[k],
-      wet = world.getBlock(f.x, Math.floor(f.y), f.z) === WATER;
-    f.v = Math.min(f.v + (wet ? 7 : GRAVITY) * dt, wet ? 4 : 30);
-    const ny = f.y - f.v * dt,
-      c = Math.floor(ny);
-    if (!world.isSolid(f.x, c, f.z)) {
-      f.y = ny;
-      crush(f);
-      continue;
-    }
-    falls.splice(k, 1);
-    let Y = c + 1;
-    for (const id of f.ids) {
-      while (Y < WORLD_HEIGHT && world.isSolid(f.x, Y, f.z)) Y++;
-      if (Y < WORLD_HEIGHT) world.setBlock(f.x, Y++, f.z, id);
-    }
-    eject(f, c + 1, Y);
-    if (quiet) continue;
-    poke(
-      f.x + 0.5,
-      c + 1,
-      f.z + 0.5,
-      0,
-      -Math.min(f.v * 0.5, 8),
-      0,
-      Math.min(f.v * 0.14, 2.5),
-      2.6,
-    );
-    if (Math.hypot(f.x - P.x, f.z - P.z) < 26 && clock.time - landT > 0.05) {
-      landT = clock.time;
-      sfx.land(clamp(f.v / 16, 0.15, 0.9));
-    }
-    if (f.v > 5) splat(f.x + 0.5, c + 1.1, f.z + 0.5, ITEM_COLORS[f.ids[0]], 3, 3);
-  }
-}
 let landT = 0;
 const under = (f, x, z, m) => x > f.x - m && x < f.x + 1 + m && z > f.z - m && z < f.z + 1 + m;
 function crush(f) {
-  if (f.hit || quiet || f.v < 3) return; // bloco caindo em cima de você
+  if (f.hit || f.v < 3) return; // bloco caindo em cima de você
   if (under(f, P.x, P.z, PW) && f.y < P.y + PH && f.y > P.y + 0.7) {
     f.hit = true;
     const v = f.v,
@@ -385,35 +221,6 @@ function eject(f, y0, y1) {
   }
   for (const b of bodies)
     if (Math.abs(b.c[0] - f.x - 0.5) < 2 && Math.abs(b.c[2] - f.z - 0.5) < 2) pts(b.X, 8);
-}
-function settle() {
-  if (!gq.size && !falls.length && !treeQ.length) return;
-  quiet = true;
-  for (let n = 0; n < 4000 && (gq.size || falls.length || treeQ.length); n++) stepGrav(0.03);
-  quiet = false;
-}
-
-const flow = [];
-function stepFlow(dt) {
-  for (let n = Math.min(flow.length, 6); n--;) {
-    const f = flow.shift();
-    f[3] -= dt;
-    if (f[3] > 0) {
-      flow.push(f);
-      continue;
-    }
-    const [x, y, z] = f;
-    if (y > SEA_LEVEL || world.getBlock(x, y, z) !== 0 || flow.length > 300) continue;
-    world.setBlock(x, y, z, WATER);
-    for (const [a, b, d] of [
-      [1, 0, 0],
-      [-1, 0, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-      [0, -1, 0],
-    ])
-      if (world.getBlock(x + a, y + b, z + d) === 0) flow.push([x + a, y + b, z + d, 0.15]);
-  }
 }
 
 /* ---------- campo de gelatina: massas e molas em cada canto de bloco ---------- */
@@ -510,11 +317,10 @@ gl.drawBuffers([gl.NONE]);
 gl.readBuffer(gl.NONE);
 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 // índices compartilhados para quads
-const MAXQ = 52000,
-  qIdx = gl.createBuffer();
+const qIdx = gl.createBuffer();
 {
-  const a = new Uint32Array(MAXQ * 6);
-  for (let i = 0; i < MAXQ; i++)
+  const a = new Uint32Array(MAX_OPAQUE_FACES * 6);
+  for (let i = 0; i < MAX_OPAQUE_FACES; i++)
     a.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3], i * 6);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qIdx);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, a, gl.STATIC_DRAW);
@@ -582,15 +388,7 @@ gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 gl.bindVertexArray(null);
 
 /* ---------- construção da malha dos chunks ---------- */
-const S = 32,
-  PA = new Uint8Array(S * S * WORLD_HEIGHT),
-  LS = new Uint8Array(S * S * WORLD_HEIGHT),
-  LB = new Uint8Array(S * S * WORLD_HEIGHT),
-  QU = new Int32Array(S * S * WORLD_HEIGHT * 2),
-  HM = new Int16Array(S * S);
-const bufO = new Uint8Array(MAXQ * 48),
-  bufT = new Uint8Array(12000 * 48);
-const ADX = [1, S * S, S];
+
 function upload(old, buf, n) {
   if (old) {
     gl.deleteBuffer(old.b);
@@ -610,176 +408,11 @@ function upload(old, buf, n) {
   gl.bindVertexArray(null);
   return { v, b, n };
 }
-function spread(L, qn) {
-  let qh = 0;
-  while (qh < qn) {
-    const i = QU[qh++],
-      l = L[i] - 1;
-    if (l <= 0) continue;
-    const x = i % S,
-      z = ((i / S) | 0) % S,
-      y = (i / (S * S)) | 0;
-    if (x > 0 && !OPAQUE[PA[i - 1]] && L[i - 1] < l) {
-      L[i - 1] = l;
-      QU[qn++] = i - 1;
-    }
-    if (x < S - 1 && !OPAQUE[PA[i + 1]] && L[i + 1] < l) {
-      L[i + 1] = l;
-      QU[qn++] = i + 1;
-    }
-    if (z > 0 && !OPAQUE[PA[i - S]] && L[i - S] < l) {
-      L[i - S] = l;
-      QU[qn++] = i - S;
-    }
-    if (z < S - 1 && !OPAQUE[PA[i + S]] && L[i + S] < l) {
-      L[i + S] = l;
-      QU[qn++] = i + S;
-    }
-    if (y > 0 && !OPAQUE[PA[i - S * S]] && L[i - S * S] < l) {
-      L[i - S * S] = l;
-      QU[qn++] = i - S * S;
-    }
-    if (y < WORLD_HEIGHT - 1 && !OPAQUE[PA[i + S * S]] && L[i + S * S] < l) {
-      L[i + S * S] = l;
-      QU[qn++] = i + S * S;
-    }
-    if (qn > QU.length - 8) break;
-  }
-}
+
 function meshChunk(c) {
-  for (let dz = -1; dz <= 1; dz++)
-    for (let dx = -1; dx <= 1; dx++) {
-      const s = world.chunkAt(c.cx + dx, c.cz + dz).blocks;
-      const x0 = dx < 0 ? 8 : 0,
-        x1 = dx > 0 ? 8 : 16,
-        z0 = dz < 0 ? 8 : 0,
-        z1 = dz > 0 ? 8 : 16;
-      for (let y = 0; y < WORLD_HEIGHT; y++)
-        for (let z = z0; z < z1; z++) {
-          let i = y * S * S + (z + dz * 16 + 8) * S + x0 + dx * 16 + 8,
-            j = y * 256 + z * 16 + x0;
-          for (let x = x0; x < x1; x++) PA[i++] = s[j++];
-        }
-    }
-  LS.fill(0);
-  LB.fill(0);
-  let qn = 0;
-  for (let i = 0; i < S * S; i++) {
-    let y = WORLD_HEIGHT - 1;
-    while (y >= 0 && !OPAQUE[PA[y * S * S + i]]) {
-      LS[y * S * S + i] = 8;
-      y--;
-    }
-    HM[i] = y + 1;
-  }
-  for (let z = 1; z < S - 1; z++)
-    for (let x = 1; x < S - 1; x++) {
-      const i = z * S + x,
-        m = Math.max(HM[i - 1], HM[i + 1], HM[i - S], HM[i + S]);
-      for (let y = HM[i]; y < m; y++) QU[qn++] = y * S * S + i;
-    }
-  spread(LS, qn);
-  qn = 0;
-  for (let i = 0; i < PA.length; i++)
-    if (LIGHT[PA[i]]) {
-      LB[i] = LIGHT[PA[i]];
-      QU[qn++] = i;
-    }
-  if (qn) spread(LB, qn);
-  const lt = c.light || (c.light = new Uint8Array(256 * WORLD_HEIGHT));
-  let no = 0,
-    nt = 0;
-  for (let y = 0; y < WORLD_HEIGHT; y++)
-    for (let z = 0; z < 16; z++)
-      for (let x = 0; x < 16; x++) {
-        const i = y * S * S + (z + 8) * S + x + 8,
-          id = PA[i];
-        lt[y * 256 + z * 16 + x] = LS[i] * 16 + LB[i];
-        if (!id) continue;
-        const tr = !OPAQUE[id];
-        for (let f = 0; f < 6; f++) {
-          const d = f >> 1,
-            sg = f & 1 ? -1 : 1;
-          if (d === 1 && (sg < 0 ? y === 0 : y === WORLD_HEIGHT - 1)) continue;
-          const N = i + ADX[d] * sg,
-            nb = PA[N];
-          if (OPAQUE[nb] || nb === id) continue;
-          if (id === WATER && nb !== 0) continue;
-          const u = (d + 1) % 3,
-            v = (d + 2) % 3,
-            U = ADX[u],
-            W = ADX[v];
-          let em = 0;
-          const ok = (j) => (j >= 0 && j < PA.length ? OPAQUE[PA[j]] : 0);
-          if (!ok(i - U)) em |= 1;
-          if (!ok(i + U)) em |= 2;
-          if (!ok(i - W)) em |= 4;
-          if (!ok(i + W)) em |= 8;
-          const buf = tr ? bufT : bufO,
-            q = tr ? nt : no;
-          if (q >= (tr ? 12000 : MAXQ)) continue;
-          const aos = [0, 0, 0, 0],
-            sk = [0, 0, 0, 0],
-            bl = [0, 0, 0, 0];
-          for (let k = 0; k < 4; k++) {
-            const cu = k === 1 || k === 2 ? 1 : -1,
-              cw = k >= 2 ? 1 : -1;
-            const a = N + U * cu,
-              b = N + W * cw,
-              e = a + W * cw,
-              oa = ok(a),
-              ob = ok(b),
-              oe = ok(e);
-            aos[k] = oa && ob ? 0 : 3 - oa - ob - oe;
-            let s = LS[N],
-              g = LB[N],
-              m = 1;
-            if (!oa) {
-              s += LS[a] || 0;
-              g += LB[a] || 0;
-              m++;
-            }
-            if (!ob) {
-              s += LS[b] || 0;
-              g += LB[b] || 0;
-              m++;
-            }
-            if (!oe && !(oa && ob)) {
-              s += LS[e] || 0;
-              g += LB[e] || 0;
-              m++;
-            }
-            sk[k] = (s / m) * 28;
-            bl[k] = Math.min(224, (g / m) * 24);
-          }
-          const flip = aos[0] + aos[2] < aos[1] + aos[3] ? 1 : 0;
-          for (let k = 0; k < 4; k++) {
-            let c4 = (k + flip) & 3;
-            if (sg < 0) c4 = (4 - c4 + (flip ? 2 : 0)) & 3;
-            const p = [x, y, z];
-            if (sg > 0) p[d]++;
-            if (c4 === 1 || c4 === 2) p[u]++;
-            if (c4 >= 2) p[v]++;
-            const low = id === WATER && PA[i + S * S] !== WATER && p[1] === y + 1 ? 1 : 0;
-            let o = (q * 4 + k) * 12;
-            buf[o] = p[0];
-            buf[o + 1] = p[1];
-            buf[o + 2] = p[2];
-            buf[o + 3] = f | (c4 << 3);
-            buf[o + 4] = id;
-            buf[o + 5] = aos[c4];
-            buf[o + 6] = sk[c4];
-            buf[o + 7] = bl[c4];
-            buf[o + 8] = em;
-            buf[o + 9] = low;
-            buf[o + 10] = buf[o + 11] = 0;
-          }
-          if (tr) nt++;
-          else no++;
-        }
-      }
-  c.opaqueMesh = upload(c.opaqueMesh, bufO, no);
-  c.clearMesh = upload(c.clearMesh, bufT, nt);
+  const { opaque, clear } = mesher.build(c);
+  c.opaqueMesh = upload(c.opaqueMesh, opaque.filled, opaque.count);
+  c.clearMesh = upload(c.clearMesh, clear.filled, clear.count);
   c.needsMesh = c.meshNow = false;
 }
 
@@ -819,138 +452,65 @@ function updateChunks(px, pz, budget) {
 /* ---------- física de pontos e corpos moles ---------- */
 
 const bodies = [];
-class Body {
+class Body extends SoftBody {
   constructor(kind, x, y, z, size, id, taper = 0) {
+    const head = random(6.28);
+    const think = random(2);
+    const blink = random(4);
+    super(x, y, z, size, { taper, heading: kind === 'mob' ? head : null });
     this.kind = kind;
     this.id = id;
-    this.size = size;
-    this.X = new Float32Array(24);
-    this.V = new Float32Array(24);
-    this.Q = new Float32Array(24);
-    this.rot = [0, 0, 0, 1];
-    this.age = 0;
-    this.c = [x, y, z];
-    this.vc = [0, 0, 0];
-    this.ground = 0;
-    this.off = [0, 0, 0];
-    this.head = random(6.28);
-    this.think = random(2);
+    this.head = head;
+    this.think = think;
+    this.blink = blink;
     this.fuse = 0;
     this.hp = 5;
     this.foe = false;
-    this.blink = random(4);
-    for (let i = 0; i < 8; i++) {
-      const t = (i >> 1) & 1 ? 1 - taper : 1 + taper * 0.3;
-      this.Q[i * 3] = ((i & 1) - 0.5) * size * t;
-      this.Q[i * 3 + 1] = (((i >> 1) & 1) - 0.5) * size;
-      this.Q[i * 3 + 2] = ((i >> 2) - 0.5) * size * t;
-    }
-    if (kind === 'mob') {
-      const h = this.head / 2;
-      this.rot = [0, Math.sin(h), 0, Math.cos(h)];
-    }
-    for (let i = 0; i < 8; i++) {
-      const g = rotate(this.rot, this.Q[i * 3], this.Q[i * 3 + 1], this.Q[i * 3 + 2]);
-      for (let a = 0; a < 3; a++) this.X[i * 3 + a] = this.c[a] + g[a];
-    }
-  }
-  kick(vx, vy, vz, spin = 0) {
-    for (let i = 0; i < 8; i++) {
-      this.V[i * 3] += vx + random(-spin, spin);
-      this.V[i * 3 + 1] += vy + random(-spin, spin);
-      this.V[i * 3 + 2] += vz + random(-spin, spin);
-    }
-  }
-  step(dt) {
-    const X = this.X,
-      U = this.V,
-      Q = this.Q,
-      c = this.c,
-      vc = this.vc;
-    this.age += dt;
-    c[0] = c[1] = c[2] = vc[0] = vc[1] = vc[2] = 0;
-    for (let i = 0; i < 24; i++) {
-      c[i % 3] += X[i] / 8;
-      vc[i % 3] += U[i] / 8;
-    }
-    // matriz A e extração robusta da rotação
-    const A = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-    for (let i = 0; i < 24; i += 3)
-      for (let j = 0; j < 3; j++)
-        for (let a = 0; a < 3; a++) A[j * 3 + a] += (X[i + a] - c[a]) * Q[i + j];
-    for (let it = 0; it < 4; it++) {
-      const r0 = rotate(this.rot, 1, 0, 0),
-        r1 = rotate(this.rot, 0, 1, 0),
-        r2 = rotate(this.rot, 0, 0, 1);
-      const w = [0, 0, 0];
-      let dn = 1e-6;
-      [r0, r1, r2].forEach((r, j) => {
-        const p = j * 3;
-        w[0] += r[1] * A[p + 2] - r[2] * A[p + 1];
-        w[1] += r[2] * A[p] - r[0] * A[p + 2];
-        w[2] += r[0] * A[p + 1] - r[1] * A[p];
-        dn += r[0] * A[p] + r[1] * A[p + 1] + r[2] * A[p + 2];
-      });
-      dn = Math.abs(dn) + 1e-6;
-      const l = Math.hypot(w[0], w[1], w[2]) / dn;
-      if (l < 1e-4) break;
-      const an = Math.min(l, 1.2),
-        s = Math.sin(an / 2) / (l * dn);
-      this.rot = multiplyRotations([w[0] * s, w[1] * s, w[2] * s, Math.cos(an / 2)], this.rot);
-    }
-    if (this.kind === 'mob' && (this.ground > 0 || this.fly) && !this.held && !this.free) {
-      const h = this.head / 2,
-        t = [0, Math.sin(h), 0, Math.cos(h)],
-        d = t[1] * this.rot[1] + t[3] * this.rot[3],
-        sg = d < 0 ? -1 : 1,
-        k = 1 - Math.exp(-7 * dt);
-      this.rot = normalizeRotation(this.rot.map((v, i) => lerp(v, t[i] * sg, k)));
-    }
-    const st = (300 / Math.pow(options.softness, 0.6)) * dt,
-      dm = 1 - Math.exp(-3.2 * dt),
-      wet = world.isWaterAt(c[0], c[1], c[2]);
-    let hit = 0;
-    for (let i = 0; i < 24; i += 3) {
-      const g = rotate(this.rot, Q[i], Q[i + 1], Q[i + 2]);
-      for (let a = 0; a < 3; a++) {
-        U[i + a] += (c[a] + g[a] - X[i + a]) * st;
-        U[i + a] += (vc[a] - U[i + a]) * dm;
-      }
-      if (!this.fly) U[i + 1] -= (wet ? -7 : GRAVITY) * dt;
-      if (wet) {
-        const f = Math.exp(-2.5 * dt);
-        U[i] *= f;
-        U[i + 1] *= f;
-        U[i + 2] *= f;
-      }
-      for (let a = 0; a < 3; a++) U[i + a] = clamp(U[i + a], -38, 38);
-      hit |= collision.movePoint(X, U, i, dt, 0.02, this.kind === 'mob' ? 0.15 : 0.4, 5);
-    }
-    if (hit & 2) {
-      if (this.ground <= 0 && vc[1] < -5 && near(c, 22)) sfx.softLand();
-      this.ground = 0.12;
-    } else this.ground -= dt;
-    const o = this.ground > 0 ? field.offsetAt(c[0], c[1] - this.size * 0.5, c[2]) : [0, 0, 0];
-    for (let a = 0; a < 3; a++) this.off[a] += (o[a] - this.off[a]) * Math.min(1, 18 * dt);
-    if (this.ground > 0 && near(c, 18))
-      poke(c[0], c[1] - this.size * 0.5, c[2], 0, -7 * this.size * dt, 0, 0, 1.3);
+    this.staysUpright = kind === 'mob';
+    this.bounce = kind === 'mob' ? 0.15 : 0.4;
   }
 }
+addAliases(Body.prototype, {
+  X: 'positions',
+  V: 'velocities',
+  rot: 'rotation',
+  c: 'center',
+  vc: 'averageVelocity',
+  off: 'wobbleOffset',
+  ground: 'groundTime',
+  head: 'heading',
+  held: 'isHeld',
+  free: 'tumbles',
+  fly: 'floats',
+});
+addAliases(FallingColumn.prototype, { v: 'speed', hit: 'hasHit' });
+events.on('body:landed', ({ body }) => {
+  if (near(body.c, 22)) sfx.softLand();
+});
+events.on('column:moved', ({ column }) => crush(column));
+events.on('column:landed', ({ column, bottom, top }) => eject(column, bottom, top));
+events.on('column:landed', ({ column: f, bottom, settling }) => {
+  if (settling) return;
+  poke(
+    f.x + 0.5,
+    bottom,
+    f.z + 0.5,
+    0,
+    -Math.min(f.speed * 0.5, 8),
+    0,
+    Math.min(f.speed * 0.14, 2.5),
+    2.6,
+  );
+  if (Math.hypot(f.x - P.x, f.z - P.z) < 26 && clock.time - landT > 0.05) {
+    landT = clock.time;
+    sfx.land(clamp(f.speed / 16, 0.15, 0.9));
+  }
+  if (f.speed > 5) splat(f.x + 0.5, bottom - 1 + 1.1, f.z + 0.5, ITEM_COLORS[f.ids[0]], 3, 3);
+});
 const near = (c, d) => Math.hypot(c[0] - P.x, c[1] - P.y, c[2] - P.z) < d;
 
-const drops = []; // respingos
-function splat(x, y, z, col, n, sp = 4) {
-  for (let i = 0; i < n; i++) {
-    if (drops.length > 90) drops.shift();
-    drops.push({
-      X: [x + random(-0.3, 0.3), y + random(-0.3, 0.3), z + random(-0.3, 0.3)],
-      V: [random(-sp, sp), random(0, sp * 1.3), random(-sp, sp)],
-      s: random(0.05, 0.15),
-      col,
-      life: random(0.7, 1.6),
-    });
-  }
-}
+// respingos
+const splat = (...details) => particles.burst(...details);
 const MOBC = ['#8d9c6a', '#a88f6b', '#6f8f93', '#b9a27c', '#7c8a5a', '#97796a'].map(hexToLinear);
 function mobAI(b, dt) {
   b.blink -= dt;
@@ -1002,7 +562,7 @@ function stepBodies(dt) {
       }
       b.foe ? foeAI(b, dt) : mobAI(b, dt);
     }
-    b.step(dt);
+    softBodies.step(b, dt, P);
     const c = b.c,
       dx = c[0] - P.x,
       dz = c[2] - P.z,
@@ -1089,16 +649,7 @@ function stepBodies(dt) {
       }
     }
   }
-  for (let k = drops.length - 1; k >= 0; k--) {
-    const p = drops[k];
-    p.life -= dt;
-    if (p.life <= 0) {
-      drops.splice(k, 1);
-      continue;
-    }
-    p.V[1] -= GRAVITY * dt;
-    collision.movePoint(p.X, p.V, 0, dt, p.s * 0.4, 0.35, 8);
-  }
+  particles.step(dt);
 }
 function explode(x, y, z) {
   sfx.explode();
@@ -2239,25 +1790,9 @@ function lookDir() {
   const c = Math.cos(P.pitch);
   return [-Math.sin(P.yaw) * c, Math.sin(P.pitch), -Math.cos(P.yaw) * c];
 }
-function ray(o, d, max, liq) {
-  let p = o.map(Math.floor),
-    t = 0,
-    n = [0, 0, 0];
-  const st = d.map((v) => (v > 0 ? 1 : -1)),
-    td = d.map((v) => Math.abs(1 / (v || 1e-9))),
-    tm = d.map((v, i) => (v > 0 ? p[i] + 1 - o[i] : o[i] - p[i]) * td[i]);
-  while (t <= max) {
-    const id = world.getBlock(p[0], p[1], p[2]);
-    if (SOLID[id] || (liq && id)) return { p, n, t, id };
-    const a = tm[0] < tm[1] ? (tm[0] < tm[2] ? 0 : 2) : tm[1] < tm[2] ? 1 : 2;
-    t = tm[a];
-    tm[a] += td[a];
-    p = p.slice();
-    p[a] += st[a];
-    n = [0, 0, 0];
-    n[a] = -st[a];
-  }
-  return null;
+function ray(o, d, max) {
+  const hit = castRay(world, o, d, max);
+  return hit && { p: hit.block, n: hit.normal, t: hit.distance, id: hit.id };
 }
 function aim() {
   if (P.rag) {
@@ -2847,7 +2382,7 @@ function drawBodies(pl) {
         );
     }
   }
-  for (const f of falls) {
+  for (const f of fallingBlocks.columns) {
     if (Math.hypot(f.x - P.x, f.z - P.z) > 60) continue;
     const st = Math.min(f.v * 0.006, 0.09),
       w = 0.5 - st * 0.6;
@@ -2891,17 +2426,17 @@ function drawBodies(pl) {
         );
     });
   }
-  for (const p of drops) {
-    const s = p.s * Math.min(1, p.life * 3),
-      v = Math.min(0.12, Math.hypot(...p.V) * 0.012);
+  for (const p of particles.droplets) {
+    const s = p.size * Math.min(1, p.life * 3),
+      v = Math.min(0.12, Math.hypot(...p.velocity) * 0.012);
     for (let i = 0; i < 8; i++) {
       const t = ((i >> 1) & 1) - 0.5;
-      TC[i * 3] = p.X[0] + ((i & 1) - 0.5) * s + t * p.V[0] * v * 0.2;
-      TC[i * 3 + 1] = p.X[1] + t * (s + Math.abs(p.V[1]) * v * 0.1);
-      TC[i * 3 + 2] = p.X[2] + ((i >> 2) - 0.5) * s + t * p.V[2] * v * 0.2;
+      TC[i * 3] = p.position[0] + ((i & 1) - 0.5) * s + t * p.velocity[0] * v * 0.2;
+      TC[i * 3 + 1] = p.position[1] + t * (s + Math.abs(p.velocity[1]) * v * 0.1);
+      TC[i * 3 + 2] = p.position[2] + ((i >> 2) - 0.5) * s + t * p.velocity[2] * v * 0.2;
     }
-    const l = world.lightAt(...p.X);
-    draw(mBall, TC, p.col, [l[0], l[1], 0, 0]);
+    const l = world.lightAt(...p.position);
+    draw(mBall, TC, p.color, [l[0], l[1], 0, 0]);
   }
 }
 // braço em primeira pessoa, com mola
@@ -3561,11 +3096,13 @@ $('fresh').onclick = () => {
     upload(c.clearMesh, null, 0);
   }
   world.startOver(seed);
-  bodies.length = drops.length = flow.length = falls.length = treeQ.length = globs.length = 0;
+  bodies.length = globs.length = 0;
+  particles.clear();
+  waterFlow.clear();
+  fallingBlocks.clear();
   P.stuck = null;
   P.slow = 0;
   $('sap').style.opacity = 0;
-  gq.clear();
   if (P.rag) endRag();
   dayCycle.reset();
   respawn();
@@ -3672,7 +3209,7 @@ document.addEventListener('visibilitychange', () => {
 addEventListener('pagehide', doSave);
 function doSave() {
   if (!saveDirty && !save && !tips) return;
-  settle();
+  fallingBlocks.settle();
   save = {
     seed: world.seed,
     e: world.exportEdits(),
@@ -3735,7 +3272,7 @@ function sim(dt) {
   stepArm(dt);
   stepBodies(dt);
   stepGlobs(dt);
-  stepGrav(dt);
+  fallingBlocks.step(dt);
   field.step(dt);
 }
 function frame(now) {
@@ -3751,7 +3288,7 @@ function frame(now) {
     for (let i = 0; i < n; i++) sim(dt / n);
     stepLife(dt);
     stepActions(dt);
-    stepFlow(dt);
+    waterFlow.step(dt);
     music.update(dayCycle.daylight);
     mobT -= dt;
     if (mobT < 0) {
@@ -3760,7 +3297,7 @@ function frame(now) {
       if (random() < 0.55) spawnFoes();
     }
     saveT += dt;
-    if (saveT > 12 && !falls.length && !gq.size && !treeQ.length) {
+    if (saveT > 12 && fallingBlocks.isIdle) {
       saveT = 0;
       if (saveDirty) doSave();
     }
@@ -3803,11 +3340,11 @@ window.JellyCraft = {
   keys: input.keys,
   opt: options.values,
   inv: () => inventory.counts,
-  falls,
-  gq,
-  settle,
+  falls: fallingBlocks.columns,
+  gq: fallingBlocks.waiting,
+  settle: () => fallingBlocks.settle(),
   treeAt: (x, z) => world.terrain.treeAt(x, z),
-  treeQ,
+  treeQ: fallingBlocks.lostTrunks,
   makeFoe,
   globs,
   FT,

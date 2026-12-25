@@ -169,7 +169,8 @@ export function installPageDriver({ seed = 12345 } = {}) {
     'id size age ground head think fuse hp foe blink max fly tm cool ph dir fall held free'.split(
       ' ',
     );
-  const toNumber = (value) => (value === undefined || value === null ? -12345.5 : Number(value));
+  // "nunca foi mexido" e "desligado" valem o mesmo para o jogo
+  const toNumber = (value) => Number(value ?? 0);
   /** Transforma uma espera (lista ou objeto) em números. */
   const waitToNumbers = (item) =>
     Array.isArray(item) ? item : [item.x, item.y, item.z, item.delay];

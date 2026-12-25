@@ -4,8 +4,12 @@ import { GameClock } from '../../src/core/game-clock.js';
 import { CraftingGrid } from '../../src/inventory/crafting-grid.js';
 import { Inventory } from '../../src/inventory/inventory.js';
 import { JellyField } from '../../src/physics/jelly-field.js';
+import { Particles } from '../../src/physics/particles.js';
 import { PointCollision } from '../../src/physics/point-collision.js';
+import { SoftBodyPhysics } from '../../src/physics/soft-body-physics.js';
 import { Options } from '../../src/save/options.js';
+import { FallingBlocks } from '../../src/world/falling-blocks.js';
+import { WaterFlow } from '../../src/world/water-flow.js';
 import { World } from '../../src/world/world.js';
 
 /** Semente que o jogo original sorteia quando `loadOriginal` usa a semente padrão. */
@@ -18,16 +22,39 @@ export function recordEvents(events, ...names) {
   return list;
 }
 
-/** Mundo, gelatina e batidas ligados entre si, como no jogo. */
+/** Mundo, água, blocos que caem, gelatina e corpos moles ligados entre si, como no jogo. */
 export function createSimulation(seed) {
   const events = new Events();
   const clock = new GameClock();
   const options = new Options();
   const world = new World(seed, events);
   const field = new JellyField(world, options, clock);
-  events.on('block:changed', ({ x, y, z }) => field.refreshBlock(x, y, z));
   const collision = new PointCollision(world, field);
-  return { events, clock, options, world, field, collision };
+  const particles = new Particles(collision);
+  const softBodies = new SoftBodyPhysics({ world, field, collision, options, events });
+  const waterFlow = new WaterFlow(world);
+  const fallingBlocks = new FallingBlocks(world, options, events);
+  events.on('trunk:lost', (trunk) => fallingBlocks.trunkLost(trunk));
+  events.on('block:changed', ({ x, y, z }) => field.refreshBlock(x, y, z));
+  events.on('block:changed', (change) => waterFlow.blockChanged(change));
+  events.on('block:changed', (change) => fallingBlocks.blockChanged(change));
+  return {
+    ...{ events, clock, options, world, field, collision },
+    ...{ particles, softBodies, waterFlow, fallingBlocks },
+  };
+}
+
+/** Monta uma plataforma lisa bem alta, sem nada em cima. */
+export function buildPlatform({ world, fallingBlocks }, id, y = 50, radius = 7) {
+  for (let x = -radius; x <= radius; x++) {
+    for (let z = -radius; z <= radius; z++) {
+      for (let height = y; height < y + 8; height++) {
+        if (world.getBlock(x, height, z)) world.setBlock(x, height, z, 0);
+      }
+      world.setBlock(x, y - 1, z, id);
+    }
+  }
+  fallingBlocks.clear();
 }
 
 /** Inventário e grade de montagem de quem está começando. */
