@@ -1096,9 +1096,9 @@ h3 {
   var maxUses = (id) => MATERIAL_USES[toolTier(id) - 1];
   var pickaxeNameForTier = (tier) => `${TYPE_NAMES[PICKAXE]} ${MATERIAL_NAMES[tier - 1]}`;
   var TOOLS = TYPE_NAMES.flatMap(
-    (typeName, type) => MATERIAL_NAMES.map((material, index) => ({
+    (typeName, type) => MATERIAL_NAMES.map((material2, index) => ({
       id: toolId(type, index + 1),
-      name: `${typeName} ${material}`,
+      name: `${typeName} ${material2}`,
       color: MATERIAL_COLORS[index],
       hardness: 1
     }))
@@ -2925,8 +2925,8 @@ h3 {
     recipe(SPRING, 2, "FFF", "F F", "PPP"),
     recipe(BARREL, 2, "PBP", "PCP", "PBP"),
     ...TOOL_MATERIALS.flatMap(
-      (material, index) => TOOL_SHAPES.map(
-        ([type, rows]) => recipe(toolId(type, index + 1), 1, ...rows.map((row) => row.replaceAll("X", material)))
+      (material2, index) => TOOL_SHAPES.map(
+        ([type, rows]) => recipe(toolId(type, index + 1), 1, ...rows.map((row) => row.replaceAll("X", material2)))
       )
     )
   ];
@@ -4567,13 +4567,13 @@ h3 {
     /** Procura um lugar em que o corpo caiba: primeiro para cima, depois para os lados. */
     #findStandingPlace(lowest) {
       const { player: player2 } = this;
-      for (let ring2 = 0; ring2 < 3; ring2++) {
+      for (let ring = 0; ring < 3; ring++) {
         for (let step = 0; step < 14; step++) {
           for (const [dx, dz] of [[0, 0], ...SIDES]) {
             const place = [
-              player2.x + dx * ring2 * 0.5,
+              player2.x + dx * ring * 0.5,
               lowest + step * 0.25,
-              player2.z + dz * ring2 * 0.5
+              player2.z + dz * ring * 0.5
             ];
             if (!player2.collidesAt(...place)) return place;
           }
@@ -5307,6 +5307,258 @@ h3 {
     });
   }
 
+  // src/core/mat4.js
+  function multiplyMatrices(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+  function viewMatrix(position, right, up, forward) {
+    return new Float32Array([
+      right[0],
+      up[0],
+      -forward[0],
+      0,
+      right[1],
+      up[1],
+      -forward[1],
+      0,
+      right[2],
+      up[2],
+      -forward[2],
+      0,
+      -dot(right, position),
+      -dot(up, position),
+      dot(forward, position),
+      1
+    ]);
+  }
+  function perspectiveMatrix(fov, aspect, near, far) {
+    const t = 1 / Math.tan(fov / 2);
+    return new Float32Array([
+      t / aspect,
+      0,
+      0,
+      0,
+      0,
+      t,
+      0,
+      0,
+      0,
+      0,
+      (far + near) / (near - far),
+      -1,
+      0,
+      0,
+      2 * far * near / (near - far),
+      0
+    ]);
+  }
+  function viewPlanes(m) {
+    const planes = [];
+    for (let i = 0; i < 3; i++) {
+      for (const side of [1, -1]) {
+        planes.push([
+          m[3] + side * m[i],
+          m[7] + side * m[4 + i],
+          m[11] + side * m[8 + i],
+          m[15] + side * m[12 + i]
+        ]);
+      }
+    }
+    return planes;
+  }
+
+  // src/render/camera.js
+  var toRadians = (degrees) => degrees * Math.PI / 180;
+  var VIEW_ANGLE = 75;
+  var ARM_VIEW_ANGLE = 1.2;
+  var FREE_DISTANCE = 4.4;
+  var Camera = class {
+    position = [0, 0, 0];
+    right = [1, 0, 0];
+    up = [0, 1, 0];
+    forward = [0, 0, -1];
+    /** Escolhas do jogador: ver por trás em pé, e ver por trás com o corpo mole. */
+    thirdPerson = false;
+    thirdPersonWhenLimp = true;
+    /** Como a câmera está neste quadro. */
+    isFirstPerson = true;
+    /** Distância até o jogador na terceira pessoa. */
+    distance = 9;
+    #viewAngle = toRadians(VIEW_ANGLE);
+    #shake = 0;
+    /** Recebe quem ela segue e o mundo, para não atravessar paredes. */
+    constructor({ player: player2, limbs: limbs2, ragdoll: ragdoll2, world: world2 }) {
+      this.player = player2;
+      this.limbs = limbs2;
+      this.ragdoll = ragdoll2;
+      this.world = world2;
+    }
+    /** Troca entre primeira e terceira pessoa. */
+    toggleView() {
+      if (this.ragdoll.isActive) this.thirdPersonWhenLimp = !this.thirdPersonWhenLimp;
+      else this.thirdPerson = !this.thirdPerson;
+    }
+    /** Começa a tremer. Com `keepStronger`, um tremor fraco não diminui um forte. */
+    shake({ strength, keepStronger }) {
+      this.#shake = keepStronger ? Math.max(this.#shake, strength) : strength;
+    }
+    /** Vai para o lugar certo neste quadro. */
+    follow(dt) {
+      const isLimp = this.ragdoll.isActive;
+      this.isFirstPerson = !(isLimp ? this.thirdPersonWhenLimp : this.thirdPerson);
+      if (!this.isFirstPerson) this.#followFromBehind(isLimp);
+      else if (isLimp) this.#followLimpHead(dt);
+      else this.#followEyes();
+      this.#tremble(dt);
+    }
+    /** Corpo mole visto por dentro: a câmera gira junto com a cabeça, um pouco atrasada. */
+    #followLimpHead(dt) {
+      const { limbs: limbs2, player: player2 } = this;
+      const head = limbs2.at(POINT.HEAD);
+      const up = normalize(subtract(head, limbs2.at(POINT.CHEST)));
+      const side = normalize(subtract(limbs2.at(POINT.RIGHT_SHOULDER), limbs2.at(POINT.LEFT_SHOULDER)));
+      const face = normalize(cross(up, side));
+      const right = normalize(cross(face, up));
+      const level = Math.cos(player2.pitch);
+      const tilt = Math.sin(player2.pitch);
+      const look = normalize(face.map((value, i) => value * level + up[i] * tilt));
+      const amount = 1 - Math.exp(-9 * dt);
+      this.forward = normalize(this.forward.map((value, i) => lerp(value, look[i], amount)));
+      const smoothRight = normalize(this.right.map((value, i) => lerp(value, right[i], amount)));
+      this.up = normalize(cross(smoothRight, this.forward));
+      this.right = cross(this.forward, this.up);
+      this.position = head.map((value, i) => value + up[i] * 0.05);
+    }
+    /** Em pé: fica nos olhos, sobe e desce com os passos e inclina de leve. */
+    #followEyes() {
+      const { player: player2 } = this;
+      const { groundOffset } = player2;
+      const { right } = player2.sides;
+      const walk = clamp(player2.walkSpeed / 5, 0, 1.4);
+      const bob = player2.isOnGround ? Math.abs(Math.sin(player2.stride)) * 0.055 * walk : 0;
+      this.position = [
+        player2.x + groundOffset[0],
+        player2.y + EYE_HEIGHT - player2.crouch * 0.22 + groundOffset[1] + bob,
+        player2.z + groundOffset[2]
+      ];
+      const roll2 = Math.sin(player2.stride) * 8e-3 * walk;
+      this.forward = player2.lookDirection;
+      this.up = normalize(cross(right, this.forward).map((value, i) => value + right[i] * roll2));
+      this.right = cross(this.forward, this.up);
+    }
+    /** Terceira pessoa: fica atrás do jogador, mais perto se houver uma parede no caminho. */
+    #followFromBehind(isLimp) {
+      const { player: player2 } = this;
+      const { groundOffset } = player2;
+      this.right = player2.sides.right;
+      this.forward = player2.lookDirection;
+      this.up = cross(this.right, this.forward);
+      const [chestX, chestY, chestZ] = this.limbs.at(POINT.CHEST);
+      const target = isLimp ? [chestX, chestY + 0.5, chestZ] : [player2.x + groundOffset[0], player2.y + 1.5 + groundOffset[1], player2.z + groundOffset[2]];
+      const back = this.forward.map((value) => -value);
+      const wall = castRay(this.world, target, back, 4.6);
+      this.distance = wall ? Math.max(0.3, wall.distance - 0.25) : FREE_DISTANCE;
+      this.position = target.map((value, i) => value + back[i] * this.distance);
+    }
+    /** Sai do lugar ao acaso, cada vez menos, até o tremor acabar. */
+    #tremble(dt) {
+      if (this.#shake <= 0) return;
+      this.#shake = Math.max(0, this.#shake - dt * 1.6);
+      const reach = this.#shake * this.#shake * 0.25;
+      this.position = this.position.map((value) => value + random(-reach, reach));
+    }
+    /** Abre o olhar aos poucos quando o jogador corre. */
+    widenWithSpeed(dt) {
+      const angle = VIEW_ANGLE + clamp(this.player.walkSpeed - 5, 0, 8) * 1.6;
+      this.#viewAngle += (toRadians(angle) - this.#viewAngle) * Math.min(1, dt * 6);
+    }
+    /** Metade da altura do que aparece a um bloco de distância; o céu usa para saber para onde olha. */
+    get halfHeight() {
+      return Math.tan(this.#viewAngle / 2);
+    }
+    /** Transformação que leva o mundo para a tela. `aspect` é a largura dividida pela altura. */
+    worldToScreen(aspect) {
+      return multiplyMatrices(perspectiveMatrix(this.#viewAngle, aspect, 0.05, 500), this.#view);
+    }
+    /** O mesmo, só para o braço da primeira pessoa. */
+    armToScreen(aspect) {
+      return multiplyMatrices(perspectiveMatrix(ARM_VIEW_ANGLE, aspect, 0.05, 10), this.#view);
+    }
+    /** Transformação que põe a câmera no centro do mundo. */
+    get #view() {
+      return viewMatrix(this.position, this.right, this.up, this.forward);
+    }
+    /** Ponto do mundo que fica a tantos blocos da câmera: para a direita, para cima e para trás. */
+    pointAt(x, y, z) {
+      const { position, right, up, forward } = this;
+      return position.map((value, i) => value + right[i] * x + up[i] * y - forward[i] * z);
+    }
+  };
+
+  // src/render/chunk-loader.js
+  var KEEP_MARGIN = 3;
+  function circleAround(radius) {
+    const places = [];
+    for (let z = -radius; z <= radius; z++) {
+      for (let x = -radius; x <= radius; x++) {
+        if (x * x + z * z <= (radius + 0.5) * (radius + 0.5)) places.push([x, z]);
+      }
+    }
+    return places.sort((a, b) => a[0] ** 2 + a[1] ** 2 - b[0] ** 2 - b[1] ** 2);
+  }
+  var ChunkLoader = class {
+    #circle = [];
+    #radius = 0;
+    /** `chunkRenderer` é quem monta e apaga os desenhos. */
+    constructor(world2, options2, chunkRenderer2) {
+      this.world = world2;
+      this.options = options2;
+      this.chunkRenderer = chunkRenderer2;
+    }
+    /** Trabalha por no máximo `budget` milésimos de segundo; o resto fica para o próximo quadro. */
+    update({ x, z }, budget) {
+      const { world: world2, chunkRenderer: chunkRenderer2 } = this;
+      const centerX = Math.floor(Math.floor(x) / CHUNK_SIZE);
+      const centerZ = Math.floor(Math.floor(z) / CHUNK_SIZE);
+      const start = performance.now();
+      for (const chunk of world2.chunks.values()) {
+        if (chunk.meshNow && chunk.light) chunkRenderer2.rebuild(chunk);
+      }
+      for (const [offsetX, offsetZ] of this.#placesInView()) {
+        const known = world2.findChunk(centerX + offsetX, centerZ + offsetZ);
+        if (known && !known.needsMesh) continue;
+        if (performance.now() - start >= budget) break;
+        chunkRenderer2.rebuild(world2.chunkAt(centerX + offsetX, centerZ + offsetZ));
+      }
+      this.#forgetFarChunks(centerX, centerZ);
+    }
+    /** Lista de lugares a mostrar, refeita só quando a distância de visão muda. */
+    #placesInView() {
+      const { viewDistance } = this.options;
+      if (this.#radius !== viewDistance) {
+        this.#radius = viewDistance;
+        this.#circle = circleAround(viewDistance);
+      }
+      return this.#circle;
+    }
+    /** Libera a memória dos pedaços que ficaram para trás. */
+    #forgetFarChunks(centerX, centerZ) {
+      const limit = this.options.viewDistance + KEEP_MARGIN;
+      for (const chunk of this.world.chunks.values()) {
+        const distance = Math.max(Math.abs(chunk.cx - centerX), Math.abs(chunk.cz - centerZ));
+        if (distance <= limit) continue;
+        this.chunkRenderer.discard(chunk);
+        this.world.unloadChunk(chunk);
+      }
+    }
+  };
+
   // src/render/chunk-mesher.js
   var MARGIN = 8;
   var SIZE = CHUNK_SIZE + MARGIN * 2;
@@ -5486,15 +5738,15 @@ h3 {
       const id = this.#blocks[cell];
       if (id === AIR) return;
       const list = OPAQUE[id] ? this.#opaque : this.#clear;
-      for (let face2 = 0; face2 < 6; face2++) {
-        const axis = face2 >> 1;
-        const side = face2 & 1 ? -1 : 1;
+      for (let face = 0; face < 6; face++) {
+        const axis = face >> 1;
+        const side = face & 1 ? -1 : 1;
         if (axis === 1 && (side < 0 ? y === 0 : y === WORLD_HEIGHT - 1)) continue;
         const neighbor = this.#blocks[cell + STEP[axis] * side];
         if (OPAQUE[neighbor] || neighbor === id) continue;
         if (id === WATER && neighbor !== AIR) continue;
         if (list.count >= list.maxFaces) continue;
-        this.#addFace(list, x, y, z, cell, face2);
+        this.#addFace(list, x, y, z, cell, face);
       }
     }
     /** 1 se há um bloco fechado em um lugar, 0 se não há. */
@@ -5502,9 +5754,9 @@ h3 {
       return cell >= 0 && cell < CELLS ? OPAQUE[this.#blocks[cell]] : 0;
     }
     /** Escreve uma face na lista. O formato dos números é o que o shader do terreno espera. */
-    #addFace(list, x, y, z, cell, face2) {
-      const axis = face2 >> 1;
-      const side = face2 & 1 ? -1 : 1;
+    #addFace(list, x, y, z, cell, face) {
+      const axis = face >> 1;
+      const side = face & 1 ? -1 : 1;
       const u = (axis + 1) % 3;
       const v = (axis + 2) % 3;
       const id = this.#blocks[cell];
@@ -5527,7 +5779,7 @@ h3 {
         bytes[at] = cornerX;
         bytes[at + 1] = cornerY;
         bytes[at + 2] = cornerZ;
-        bytes[at + 3] = face2 | corner << 3;
+        bytes[at + 3] = face | corner << 3;
         bytes[at + 4] = id;
         bytes[at + 5] = openness[corner];
         bytes[at + 6] = this.#cornerSky[corner];
@@ -5580,6 +5832,1664 @@ h3 {
         this.#cornerSky[corner] = skySum / count * 28;
         this.#cornerGlow[corner] = Math.min(224, glowSum / count * 24);
       }
+    }
+  };
+
+  // src/render/chunk-renderer.js
+  var CORNERS_PER_FACE = 6;
+  function faceOrder() {
+    const order = new Uint32Array(MAX_OPAQUE_FACES * CORNERS_PER_FACE);
+    for (let face = 0; face < MAX_OPAQUE_FACES; face++) {
+      const first = face * 4;
+      order.set([first, first + 1, first + 2, first, first + 2, first + 3], face * CORNERS_PER_FACE);
+    }
+    return order;
+  }
+  var ChunkRenderer = class {
+    /** `mesher` é quem monta as faces de cada pedaço. */
+    constructor(gl2, mesher) {
+      this.gl = gl2;
+      this.mesher = mesher;
+      this.orderBuffer = gl2.createBuffer();
+      gl2.bindBuffer(gl2.ELEMENT_ARRAY_BUFFER, this.orderBuffer);
+      gl2.bufferData(gl2.ELEMENT_ARRAY_BUFFER, faceOrder(), gl2.STATIC_DRAW);
+    }
+    /** Monta de novo um pedaço que mudou e troca o desenho antigo pelo novo. */
+    rebuild(chunk) {
+      const { opaque, clear } = this.mesher.build(chunk);
+      this.discard(chunk);
+      chunk.opaqueMesh = this.#send(opaque);
+      chunk.clearMesh = this.#send(clear);
+      chunk.needsMesh = false;
+      chunk.meshNow = false;
+    }
+    /** Apaga da placa de vídeo o desenho de um pedaço. */
+    discard(chunk) {
+      for (const mesh of [chunk.opaqueMesh, chunk.clearMesh]) {
+        if (!mesh) continue;
+        this.gl.deleteBuffer(mesh.buffer);
+        this.gl.deleteVertexArray(mesh.vertexArray);
+      }
+      chunk.opaqueMesh = null;
+      chunk.clearMesh = null;
+    }
+    /** Copia uma lista de faces para a placa de vídeo; devolve `null` se ela estiver vazia. */
+    #send(faces) {
+      if (!faces.count) return null;
+      const { gl: gl2 } = this;
+      const vertexArray = gl2.createVertexArray();
+      const buffer = gl2.createBuffer();
+      gl2.bindVertexArray(vertexArray);
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, buffer);
+      gl2.bufferData(gl2.ARRAY_BUFFER, faces.filled, gl2.STATIC_DRAW);
+      for (let group = 0; group < 3; group++) {
+        gl2.enableVertexAttribArray(group);
+        gl2.vertexAttribIPointer(group, 4, gl2.UNSIGNED_BYTE, BYTES_PER_CORNER, group * 4);
+      }
+      gl2.bindBuffer(gl2.ELEMENT_ARRAY_BUFFER, this.orderBuffer);
+      gl2.bindVertexArray(null);
+      return { vertexArray, buffer, count: faces.count };
+    }
+    /** Desenha as faces fechadas de um pedaço, se houver. */
+    drawOpaque(program, chunk) {
+      this.#draw(program, chunk, chunk.opaqueMesh);
+    }
+    /** Desenha a água e o vidro de um pedaço, se houver. */
+    drawClear(program, chunk) {
+      this.#draw(program, chunk, chunk.clearMesh);
+    }
+    /** Desenha uma das partes de um pedaço no lugar dele. */
+    #draw({ uniforms }, chunk, mesh) {
+      if (!mesh) return;
+      const { gl: gl2 } = this;
+      gl2.uniform3i(uniforms.uOrg, chunk.cx * CHUNK_SIZE, 0, chunk.cz * CHUNK_SIZE);
+      gl2.bindVertexArray(mesh.vertexArray);
+      gl2.drawElements(gl2.TRIANGLES, mesh.count * CORNERS_PER_FACE, gl2.UNSIGNED_INT, 0);
+    }
+  };
+
+  // src/render/program.js
+  function compileShader(gl2, type, code) {
+    const shader = gl2.createShader(type);
+    gl2.shaderSource(shader, code);
+    gl2.compileShader(shader);
+    if (!gl2.getShaderParameter(shader, gl2.COMPILE_STATUS)) {
+      throw new Error(gl2.getShaderInfoLog(shader));
+    }
+    return shader;
+  }
+  function createProgram(gl2, vertexCode, fragmentCode) {
+    const program = gl2.createProgram();
+    gl2.attachShader(program, compileShader(gl2, gl2.VERTEX_SHADER, vertexCode));
+    gl2.attachShader(program, compileShader(gl2, gl2.FRAGMENT_SHADER, fragmentCode));
+    gl2.linkProgram(program);
+    if (!gl2.getProgramParameter(program, gl2.LINK_STATUS)) {
+      throw new Error(gl2.getProgramInfoLog(program));
+    }
+    const uniforms = {};
+    const count = gl2.getProgramParameter(program, gl2.ACTIVE_UNIFORMS);
+    for (let i = 0; i < count; i++) {
+      const { name } = gl2.getActiveUniform(program, i);
+      uniforms[name.replace("[0]", "")] = gl2.getUniformLocation(program, name);
+    }
+    return { program, uniforms };
+  }
+
+  // src/render/settings.js
+  var SHADOW_MAP_SIZE = 1536;
+
+  // src/render/shaders/glsl.js
+  var toGlsl = (number) => {
+    const text = String(number);
+    return /[.e]/.test(text) ? text : `${text}.`;
+  };
+  var toGlslVec3 = (values) => `vec3(${values.map((value) => value.toFixed(4)).join(",")})`;
+
+  // src/render/shaders/common.js
+  var HEADER = `#version 300 es
+precision highp float;precision highp int;precision highp sampler3D;precision highp sampler2DShadow;
+`;
+  var LIGHTING = `
+  uniform vec3 uCam;    // posição da câmera
+  uniform vec3 uL;      // direção de onde vem a luz do sol ou da lua
+  uniform vec3 uLc;     // cor dessa luz
+  uniform vec3 uAmb;    // cor da luz que vem do céu inteiro
+  uniform vec3 uFogC;   // cor da neblina
+  uniform float uFog;   // distância em que a neblina esconde tudo
+  uniform float uT;     // tempo de jogo
+  uniform float uShOn;  // 1 com sombras ligadas
+  uniform float uPx;    // 1 com o visual pixelado
+  uniform sampler2DShadow uSh;  // mapa de sombras
+  uniform mat4 uSM;     // leva um ponto do mundo para o mapa de sombras
+
+  // sorteio que depende só da posição: o mesmo lugar dá sempre o mesmo número
+  float h13(vec3 p) {
+    p = fract(p*.1031);
+    p += dot(p, p.zyx+31.32);
+    return fract((p.x+p.y)*p.z);
+  }
+
+  // quanto de sol chega neste ponto: 0 na sombra, 1 no sol (média de quatro leituras vizinhas)
+  float shadow(vec3 w, vec3 n) {
+    if (uShOn<.5) return 1.;
+    vec3 c = (uSM*vec4(w+n*.09, 1.)).xyz*.5+.5;
+    vec2 e = abs(c.xy-.5);
+    float f = smoothstep(.42, .5, max(e.x, e.y));
+    if (f >= 1. || c.z>1.) return 1.;
+    float s = 0., o = .8/${toGlsl(SHADOW_MAP_SIZE)};
+    s += texture(uSh, vec3(c.xy+vec2(-o, -o), c.z));
+    s += texture(uSh, vec3(c.xy+vec2(o, -o), c.z));
+    s += texture(uSh, vec3(c.xy+vec2(-o, o), c.z));
+    s += texture(uSh, vec3(c.xy+vec2(o, o), c.z));
+    return mix(s*.25, 1., f);
+  }
+
+  // pinta a superfície como gelatina: luz macia, brilho nas bordas e luz atravessando por trás
+  // ao: cantos escuros; sky: luz do céu; blk: luz de blocos; emi: brilho próprio
+  vec3 jelly(vec3 col, vec3 N, vec3 P, float ao, float sky, float blk, float emi) {
+    vec3 Vw = uCam-P;
+    float dist = length(Vw);
+    Vw /= dist;
+    float nl = dot(N, uL), nv = max(dot(N, Vw), 0.);
+    float sun = shadow(P, N)*smoothstep(.45, 1., sky);
+    float wrap = clamp((nl+.4)/1.4, 0., 1.);
+    vec3 lit = uLc*wrap*sun+uAmb*(.72+.28*N.y)*sky*ao+vec3(1., .72, .4)*blk*1.25+vec3(.035, .03, .05)*ao;
+    float back = pow(clamp(dot(-Vw, uL)*.5+.5, 0., 1.), 4.);
+    vec3 c = col*lit+col*uLc*back*.55*mix(.35, 1., sun)*sky;
+    vec3 H = normalize(uL+Vw);
+    float nh = max(dot(N, H), 0.);
+    c += uLc*sun*(pow(nh, 110.)*1.1+pow(nh, 16.)*.09)*(uPx>.5 ? .3 : 1.);
+    float fr = pow(1.-nv, 3.);
+    c += (uAmb*.5+col*.3)*fr*sky*.7;
+    c += col*emi;
+    return mix(c, uFogC, smoothstep(uFog*.55, uFog, dist));
+  }
+
+  // ajusta a cor final para a tela, sem estourar os claros
+  vec3 outc(vec3 c) {
+    c = c/(1.+c*.22)*1.1;
+    return pow(max(c, 0.), vec3(1./2.2));
+  }
+`;
+  var wave = ({ speed, first, second }, [a, b]) => `sin(uT2*${toGlsl(speed)}+p.${a}*${toGlsl(first)}+p.${b}*${toGlsl(second)})`;
+  var JELLY_DISPLACEMENT = `
+  uniform sampler3D uField;     // quanto cada canto saiu do lugar
+  uniform ivec3 uBase;          // canto do mundo onde o campo começa
+  uniform float uT2, uWob;      // tempo de jogo e moleza escolhida no menu
+  const ivec3 NF = ivec3(${FIELD_SIZE.x}, ${FIELD_SIZE.y}, ${FIELD_SIZE.z});
+
+  // deslocamento de um canto: balanço de repouso mais o que o campo de gelatina guardou
+  vec3 disp(ivec3 n) {
+    vec3 p = vec3(n);
+    vec3 d = ${toGlsl(WOBBLE.strength)}*uWob*vec3(${wave(WOBBLE.x, "yz")}, ${wave(WOBBLE.y, "xz")}, ${wave(WOBBLE.z, "yx")});
+    ivec3 r = n-uBase;
+    if (all(greaterThanEqual(r, ivec3(0))) && all(lessThan(r, NF))) d += texelFetch(uField, (((n%NF)+NF)%NF).xzy, 0).xyz;
+    return d;
+  }
+`;
+  var DEPTH_ONLY_FRAGMENT = `${HEADER}void main(){}`;
+
+  // src/render/shaders/line.js
+  var LINE_VERTEX = `${HEADER}
+  layout(location = 0) in vec3 a0;
+  uniform mat4 uVP;
+  void main() {
+    gl_Position = uVP*vec4(a0, 1.);
+  }`;
+  var LINE_FRAGMENT = `${HEADER}
+  out vec4 o;
+  uniform vec4 uCol;
+  void main() {
+    o = uCol;
+  }`;
+
+  // src/render/block-outline.js
+  var GAP = 0.012;
+  var COLOR = [1, 1, 1, 0.85];
+  var EDGES = [
+    [0, 1],
+    [2, 3],
+    [4, 5],
+    [6, 7],
+    [0, 2],
+    [1, 3],
+    [4, 6],
+    [5, 7],
+    [0, 4],
+    [1, 5],
+    [2, 6],
+    [3, 7]
+  ];
+  var NUMBERS_PER_EDGE = 6;
+  function outlinePoints([blockX, blockY, blockZ], field2) {
+    const corners = [];
+    for (let i = 0; i < 8; i++) {
+      const sides = [i & 1, i >> 1 & 1, i >> 2];
+      const corner = [blockX + sides[0], blockY + sides[1], blockZ + sides[2]];
+      const offset = [0, 0, 0];
+      field2.addNodeOffset(...corner, offset);
+      corners.push(corner.map((value, k) => value + offset[k] + (sides[k] * 2 - 1) * GAP));
+    }
+    return new Float32Array(EDGES.flatMap(([from, to]) => [...corners[from], ...corners[to]]));
+  }
+  var BlockOutline = class {
+    /** Prepara o shader e o espaço para as linhas. */
+    constructor(gl2) {
+      this.gl = gl2;
+      this.program = createProgram(gl2, LINE_VERTEX, LINE_FRAGMENT);
+      this.vertexArray = gl2.createVertexArray();
+      this.buffer = gl2.createBuffer();
+      gl2.bindVertexArray(this.vertexArray);
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, this.buffer);
+      const bytes = EDGES.length * NUMBERS_PER_EDGE * Float32Array.BYTES_PER_ELEMENT;
+      gl2.bufferData(gl2.ARRAY_BUFFER, bytes, gl2.DYNAMIC_DRAW);
+      gl2.enableVertexAttribArray(0);
+      gl2.vertexAttribPointer(0, 3, gl2.FLOAT, false, 0, 0);
+      gl2.bindVertexArray(null);
+    }
+    /** Desenha o contorno do bloco que está nesta posição. */
+    draw(block, field2, worldToScreen) {
+      const { gl: gl2 } = this;
+      const { program, uniforms } = this.program;
+      gl2.useProgram(program);
+      gl2.uniformMatrix4fv(uniforms.uVP, false, worldToScreen);
+      gl2.uniform4f(uniforms.uCol, ...COLOR);
+      gl2.enable(gl2.BLEND);
+      gl2.blendFunc(gl2.SRC_ALPHA, gl2.ONE_MINUS_SRC_ALPHA);
+      gl2.bindVertexArray(this.vertexArray);
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, this.buffer);
+      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, outlinePoints(block, field2));
+      gl2.drawArrays(gl2.LINES, 0, EDGES.length * 2);
+    }
+  };
+
+  // src/render/shader-inputs.js
+  var JELLY_UNIT = 0;
+  var SHADOW_UNIT = 1;
+  function setTerrainInputs(gl2, { program, uniforms }, matrix, { field: field2, clock: clock2, options: options2 }) {
+    gl2.useProgram(program);
+    gl2.uniformMatrix4fv(uniforms.uVP, false, matrix);
+    gl2.uniform1i(uniforms.uField, JELLY_UNIT);
+    gl2.uniform3i(uniforms.uBase, field2.origin[0], field2.origin[1], field2.origin[2]);
+    gl2.uniform1f(uniforms.uT2, clock2.time);
+    gl2.uniform1f(uniforms.uWob, options2.softness);
+  }
+  function setLightInputs(gl2, { uniforms }, frame2, { clock: clock2, options: options2 }) {
+    const { sky, fog } = frame2;
+    gl2.uniform3fv(uniforms.uCam, frame2.eye);
+    gl2.uniform3fv(uniforms.uL, sky.lightDirection);
+    gl2.uniform3fv(uniforms.uLc, sky.lightColor);
+    gl2.uniform3fv(uniforms.uAmb, sky.ambientColor);
+    gl2.uniform3fv(uniforms.uFogC, fog.color);
+    gl2.uniform1f(uniforms.uFog, fog.distance);
+    gl2.uniform1f(uniforms.uT, clock2.time);
+    gl2.uniform1f(uniforms.uShOn, options2.shadows ? 1 : 0);
+    gl2.uniform1f(uniforms.uPx, options2.pixelated ? 1 : 0);
+    gl2.uniform1i(uniforms.uSh, SHADOW_UNIT);
+    gl2.uniformMatrix4fv(uniforms.uSM, false, frame2.shadowMatrix);
+  }
+
+  // src/render/jelly-texture.js
+  var JellyTexture = class {
+    /** Reserva o espaço da textura, ainda vazia. */
+    constructor(gl2) {
+      this.gl = gl2;
+      this.texture = gl2.createTexture();
+      gl2.activeTexture(gl2.TEXTURE0 + JELLY_UNIT);
+      gl2.bindTexture(gl2.TEXTURE_3D, this.texture);
+      const { x, y, z } = FIELD_SIZE;
+      gl2.texImage3D(gl2.TEXTURE_3D, 0, gl2.RGBA16F, x, z, y, 0, gl2.RGBA, gl2.FLOAT, null);
+      gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_MIN_FILTER, gl2.NEAREST);
+      gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_MAG_FILTER, gl2.NEAREST);
+      gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_WRAP_S, gl2.REPEAT);
+      gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_WRAP_T, gl2.REPEAT);
+      gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_WRAP_R, gl2.REPEAT);
+    }
+    /** Copia o campo para a textura, se ele estiver se mexendo (ou se o jogo acabou de abrir). */
+    update(field2, clock2) {
+      const { gl: gl2 } = this;
+      gl2.activeTexture(gl2.TEXTURE0 + JELLY_UNIT);
+      gl2.bindTexture(gl2.TEXTURE_3D, this.texture);
+      if (!field2.isAwake && clock2.time >= 1) return;
+      const { x, y, z } = FIELD_SIZE;
+      const { displacement } = field2;
+      gl2.texSubImage3D(gl2.TEXTURE_3D, 0, 0, 0, 0, x, z, y, gl2.RGBA, gl2.FLOAT, displacement);
+    }
+  };
+
+  // src/render/round-shape.js
+  function roundPoint(point, axis, side, roundness) {
+    const inner = point.map((value) => clamp(value, -(1 - roundness), 1 - roundness));
+    let outward = point.map((value, i) => value - inner[i]);
+    let length = Math.hypot(...outward);
+    if (length < 1e-6) {
+      outward = [0, 0, 0];
+      outward[axis] = side;
+      length = 1;
+    }
+    const normal = outward.map((value) => value / length);
+    const position = inner.map((value, i) => (value + normal[i] * roundness) * 0.5 + 0.5);
+    return { position, normal };
+  }
+  function createRoundShape(roundness, divisions) {
+    const points = [];
+    const order = [];
+    for (let face = 0; face < 6; face++) {
+      const axis = face >> 1;
+      const side = face & 1 ? -1 : 1;
+      const first = points.length / 6;
+      for (let row = 0; row <= divisions; row++) {
+        for (let column = 0; column <= divisions; column++) {
+          const point = [0, 0, 0];
+          point[axis] = side;
+          point[(axis + 1) % 3] = column / divisions * 2 - 1;
+          point[(axis + 2) % 3] = row / divisions * 2 - 1;
+          const { position, normal } = roundPoint(point, axis, side, roundness);
+          points.push(...position, ...normal);
+        }
+      }
+      const rowLength = divisions + 1;
+      for (let row = 0; row < divisions; row++) {
+        for (let column = 0; column < divisions; column++) {
+          const corner = first + row * rowLength + column;
+          order.push(corner, corner + 1, corner + rowLength + 1);
+          order.push(corner, corner + rowLength + 1, corner + rowLength);
+        }
+      }
+    }
+    return { points: new Float32Array(points), order: new Uint16Array(order) };
+  }
+
+  // src/render/shaders/entity.js
+  var ENTITY_VERTEX = `${HEADER}
+  layout(location = 0) in vec3 a0;
+  layout(location = 1) in vec3 a1;
+  uniform mat4 uVP;
+  uniform vec3 uC[8];   // os 8 cantos da caixa mole
+  uniform vec3 uA, uB;  // começo e tamanho da peça dentro da caixa
+  out vec3 vW, vN, vP;
+  void main() {
+    vec3 p = uA+a0*uB;
+    vP = p;
+    vec3 u = p, w = 1.-p;
+    // estica a peça entre os 8 cantos
+    vec3 x00 = mix(uC[0], uC[1], u.x), x10 = mix(uC[2], uC[3], u.x), x01 = mix(uC[4], uC[5], u.x), x11 = mix(uC[6], uC[7], u.x);
+    vec3 y0 = mix(x00, x10, u.y), y1 = mix(x01, x11, u.y);
+    vW = mix(y0, y1, u.z);
+    // descobre para onde a superfície aponta depois de esticada
+    vec3 dz = y1-y0, dy = mix(x10-x00, x11-x01, u.z);
+    vec3 dx = mix(mix(uC[1]-uC[0], uC[3]-uC[2], u.y), mix(uC[5]-uC[4], uC[7]-uC[6], u.y), u.z);
+    vec3 n = a1/uB;
+    vN = n.x*cross(dy, dz)+n.y*cross(dz, dx)+n.z*cross(dx, dy);
+    gl_Position = uVP*vec4(vW, 1.);
+  }`;
+  var ENTITY_FRAGMENT = `${HEADER}${LIGHTING}
+  in vec3 vW, vN, vP;
+  uniform vec3 uCol;  // cor
+  uniform vec4 uMat;  // luz do céu, luz de blocos, brilho próprio, bolhas
+  out vec4 o;
+  void main() {
+    vec3 N = normalize(vN), Vw = normalize(uCam-vW);
+    if (dot(N, Vw)<0.) N = -N;
+    vec3 col = uCol;
+    if (uMat.w>0. && uPx>.5) {
+      col *= .84+.3*floor(h13(floor(vP*9.+.37)+3.)*4.)/3.;
+    } else if (uMat.w>0.) {
+      vec3 q = vP*3.2-Vw*.3, ci = floor(q), f = fract(q)-.5;
+      float r = .12+.2*h13(ci+4.), l = length(f);
+      col *= 1.+uMat.w*(h13(ci+9.)>.5 ? 1. : 0.)*.4*smoothstep(r, r*.5, l);
+      col *= .85+.4*pow(1.-max(dot(N, Vw), 0.), 2.);
+    }
+    o = vec4(outc(jelly(col, N, vW, 1., uMat.x, uMat.y, uMat.z)), 1.);
+  }`;
+
+  // src/render/model-painter.js
+  var DIVISIONS = 8;
+  var CORNER = [0, 0, 0];
+  var WHOLE = [1, 1, 1];
+  var material = (light, glow = 0, bubbles = 0) => [light[0], light[1], glow, bubbles];
+  function sendShape(gl2, { points, order }) {
+    const vertexArray = gl2.createVertexArray();
+    gl2.bindVertexArray(vertexArray);
+    gl2.bindBuffer(gl2.ARRAY_BUFFER, gl2.createBuffer());
+    gl2.bufferData(gl2.ARRAY_BUFFER, points, gl2.STATIC_DRAW);
+    const stride = 6 * Float32Array.BYTES_PER_ELEMENT;
+    for (let i = 0; i < 2; i++) {
+      gl2.enableVertexAttribArray(i);
+      gl2.vertexAttribPointer(i, 3, gl2.FLOAT, false, stride, i * stride / 2);
+    }
+    gl2.bindBuffer(gl2.ELEMENT_ARRAY_BUFFER, gl2.createBuffer());
+    gl2.bufferData(gl2.ELEMENT_ARRAY_BUFFER, order, gl2.STATIC_DRAW);
+    gl2.bindVertexArray(null);
+    return { vertexArray, count: order.length };
+  }
+  var ModelPainter = class {
+    #current = null;
+    /** Prepara os shaders e as formas. */
+    constructor(gl2) {
+      this.gl = gl2;
+      this.colorProgram = createProgram(gl2, ENTITY_VERTEX, ENTITY_FRAGMENT);
+      this.shadowProgram = createProgram(gl2, ENTITY_VERTEX, DEPTH_ONLY_FRAGMENT);
+      this.shapes = {
+        box: sendShape(gl2, createRoundShape(0.32, DIVISIONS)),
+        ball: sendShape(gl2, createRoundShape(0.98, DIVISIONS)),
+        pill: sendShape(gl2, createRoundShape(0.62, DIVISIONS))
+      };
+    }
+    /** As próximas peças só fazem sombra. */
+    startShadows(worldToLight) {
+      this.#start(this.shadowProgram, worldToLight);
+    }
+    /** As próximas peças aparecem na tela. */
+    startColors(worldToScreen) {
+      this.#start(this.colorProgram, worldToScreen);
+    }
+    /** Troca de shader. */
+    #start(program, matrix) {
+      this.#current = program;
+      this.gl.useProgram(program.program);
+      this.gl.uniformMatrix4fv(program.uniforms.uVP, false, matrix);
+    }
+    /** Cubo de quinas redondas. */
+    box(corners, color, surface, start, size) {
+      this.#draw(this.shapes.box, corners, color, surface, start, size);
+    }
+    /** Bola. */
+    ball(corners, color, surface, start, size) {
+      this.#draw(this.shapes.ball, corners, color, surface, start, size);
+    }
+    /** Forma entre o cubo e a bola. */
+    pill(corners, color, surface, start, size) {
+      this.#draw(this.shapes.pill, corners, color, surface, start, size);
+    }
+    /** Desenha uma forma. */
+    #draw(shape, corners, color, surface, start = CORNER, size = WHOLE) {
+      const { gl: gl2 } = this;
+      const { uniforms } = this.#current;
+      gl2.uniform3fv(uniforms.uC, corners);
+      gl2.uniform3fv(uniforms.uA, start);
+      gl2.uniform3fv(uniforms.uB, size);
+      if (this.#current === this.colorProgram) {
+        gl2.uniform3fv(uniforms.uCol, color);
+        gl2.uniform4fv(uniforms.uMat, surface);
+      }
+      gl2.bindVertexArray(shape.vertexArray);
+      gl2.drawElements(gl2.TRIANGLES, shape.count, gl2.UNSIGNED_SHORT, 0);
+    }
+  };
+
+  // src/render/models/block-model.js
+  var BUBBLES = 1;
+  var BARREL_BAND = [0.9, 0.9, 0.9];
+  var LANTERN_GLOW = 1.1;
+  function drawBlock(painter, corners, light, { id, color, glow = 0, bandGlow = 0 }) {
+    painter.box(corners, color, material(light, glow, BUBBLES));
+    if (isGrassy(id)) {
+      painter.box(
+        corners,
+        ITEM_COLORS[CLAY],
+        material(light, 0, BUBBLES),
+        [-0.015, -0.02, -0.015],
+        [1.03, 0.6, 1.03]
+      );
+    }
+    if (id === BARREL) {
+      painter.box(
+        corners,
+        BARREL_BAND,
+        material(light, bandGlow),
+        [-0.02, 0.38, -0.02],
+        [1.04, 0.24, 1.04]
+      );
+    }
+  }
+
+  // src/render/models/palette.js
+  var WHITE = [0.95, 0.95, 0.95];
+  var DARK = [0.02, 0.01, 0.03];
+  var STEM = hexToLinear("#a8541f");
+  var RING = hexToLinear("#a9793f");
+  var TEAL = hexToLinear("#4fb3a5");
+  var GLOW = [1.6, 0.75, 0.15];
+  var CLOTHES = hexToLinear("#8a4632");
+  var TROUSERS = hexToLinear("#3d4759");
+  var SKIN = hexToLinear("#58a89c");
+
+  // src/render/models/soft-box.js
+  var CORNERS2 = 8;
+  var createBox = () => new Float32Array(CORNERS2 * 3);
+  var cornerSides = (corner) => [corner & 1, corner >> 1 & 1, corner >> 2];
+  var shared = createBox();
+  function boxBetween(from, to, right, { startWidth, endWidth, depth, overhang = 0 }) {
+    const path = subtract(to, from);
+    const length = Math.hypot(...path) || 1e-4;
+    const along = [path[0] / length, path[1] / length, path[2] / length];
+    const lean = dot(right, along);
+    let side = subtract(
+      right,
+      along.map((value) => value * lean)
+    );
+    if (Math.hypot(...side) < 0.05) side = cross(along, [0, 1, 0.3]);
+    side = normalize(side);
+    const front = cross(side, along);
+    for (let corner = 0; corner < CORNERS2; corner++) {
+      const [isRight, isEnd, isFront] = cornerSides(corner);
+      const width = (isEnd ? endWidth : startWidth) * (isRight - 0.5);
+      const thickness = depth * (isFront - 0.5);
+      for (let axis = 0; axis < 3; axis++) {
+        const tip = isEnd ? to[axis] + along[axis] * overhang : from[axis] - along[axis] * overhang;
+        shared[corner * 3 + axis] = tip + side[axis] * width + front[axis] * thickness;
+      }
+    }
+    return shared;
+  }
+
+  // src/render/models/tool-model.js
+  var HEADS = {
+    [PICKAXE]: [
+      { from: [0.93, 0, 0], to: [0.93, -0.15, 0], startWidth: 0.07, endWidth: 0.05, depth: 0.05 },
+      {
+        from: [0.93, -0.14, 0.01],
+        to: [0.93, -0.2, -0.09],
+        startWidth: 0.05,
+        endWidth: 0.02,
+        depth: 0.04
+      },
+      { from: [0.93, 0, 0], to: [0.93, 0.1, 0.06], startWidth: 0.07, endWidth: 0.03, depth: 0.05 }
+    ],
+    [AXE]: [
+      {
+        from: [0.9, 0.02, 0],
+        to: [0.9, -0.09, -0.03],
+        startWidth: 0.09,
+        endWidth: 0.17,
+        depth: 0.04
+      },
+      { from: [0.9, 0, 0], to: [0.9, 0.06, 0.02], startWidth: 0.08, endWidth: 0.06, depth: 0.05 }
+    ],
+    [SHOVEL]: [
+      { from: [0.88, 0, 0], to: [1.32, 0, 0], startWidth: 0.11, endWidth: 0.13, depth: 0.03 },
+      { from: [1.32, 0, 0], to: [1.42, 0, 0], startWidth: 0.13, endWidth: 0.05, depth: 0.03 }
+    ],
+    [SWORD]: [
+      {
+        from: [0.42, -0.08, -0.03],
+        to: [0.42, 0.08, 0.03],
+        startWidth: 0.04,
+        endWidth: 0.04,
+        depth: 0.05
+      },
+      { from: [0.44, 0, 0], to: [1.35, 0, 0], startWidth: 0.07, endWidth: 0.06, depth: 0.025 },
+      { from: [1.35, 0, 0], to: [1.5, 0, 0], startWidth: 0.06, endWidth: 0.01, depth: 0.02 }
+    ]
+  };
+  var HANDLE = { startWidth: 0.036, endWidth: 0.036, depth: 0.036, overhang: 0.01 };
+  var SWORD_HANDLE_END = 0.45;
+  function drawTool(painter, tool, pointOnHandle, right, surface) {
+    const handleEnd = tool?.type === SWORD ? SWORD_HANDLE_END : 1;
+    const handle = boxBetween(pointOnHandle(0, 0, 0), pointOnHandle(handleEnd, 0, 0), right, HANDLE);
+    painter.box(handle, ITEM_COLORS[ROD], surface);
+    if (!tool) return;
+    for (const part of HEADS[tool.type]) {
+      const metal = boxBetween(pointOnHandle(...part.from), pointOnHandle(...part.to), right, part);
+      painter.box(metal, ITEM_COLORS[tool.id], surface);
+    }
+  }
+
+  // src/render/models/arm-model.js
+  var BUBBLES2 = 0.8;
+  var SLEEVE = { startWidth: 0.2, endWidth: 0.17, depth: 0.18, overhang: 0.06 };
+  var FIST = { startWidth: 0.19, endWidth: 0.19, depth: 0.19, overhang: 0.06 };
+  var HALF_BLOCK = 0.115;
+  var BLOCK_TURN = 0.6;
+  var box = createBox();
+  function drawSleeve(painter, camera, hit, sway, surface) {
+    const shoulder = camera.pointAt(0.5, -0.62, -0.28);
+    const wrist = camera.pointAt(
+      0.34 - hit * 0.2 + sway[0],
+      -0.4 + hit * 0.16 + sway[1],
+      -0.72 - hit * 0.22
+    );
+    painter.pill(boxBetween(shoulder, wrist, camera.right, SLEEVE), CLOTHES, surface);
+    const knuckles = camera.pointAt(
+      0.33 - hit * 0.2 + sway[0] * 1.2,
+      -0.37 + hit * 0.16 + sway[1] * 1.2,
+      -0.8 - hit * 0.22
+    );
+    painter.ball(boxBetween(wrist, knuckles, camera.right, FIST), SKIN, surface);
+  }
+  function drawHeldTool(painter, tool, camera, hit, sway, surface) {
+    const bottom = [0.35, -0.42, -0.72];
+    const top = [0.19, 0.02 - hit * 0.1, -0.98];
+    const pointOnHandle = (t, x, y) => camera.pointAt(
+      lerp(bottom[0], top[0], t) + x - hit * 0.24 + sway[0] * 1.2,
+      lerp(bottom[1], top[1], t) + y - hit * 0.14 + sway[1] * 1.2,
+      lerp(bottom[2], top[2], t) - hit * 0.24
+    );
+    drawTool(painter, tool, pointOnHandle, camera.right, surface);
+  }
+  function drawHeldBlock(painter, id, camera, hit, sway, light) {
+    const center = [
+      0.3 - hit * 0.2 + sway[0] * 1.15,
+      -0.23 + hit * 0.18 + sway[1] * 1.15,
+      -0.84 - hit * 0.24
+    ];
+    const turnX = Math.cos(BLOCK_TURN);
+    const turnZ = Math.sin(BLOCK_TURN);
+    for (let corner = 0; corner < 8; corner++) {
+      const [x, y, z] = cornerSides(corner).map((side) => (side * 2 - 1) * HALF_BLOCK);
+      const lag = y > 0 ? 0.55 : 0;
+      const point = camera.pointAt(
+        center[0] + x * turnX + z * turnZ + sway[0] * lag,
+        center[1] + y + sway[1] * lag * 0.6,
+        center[2] - x * turnZ + z * turnX
+      );
+      box.set(point, corner * 3);
+    }
+    const glow = id === LANTERN ? LANTERN_GLOW : 0;
+    drawBlock(painter, box, light, { id, color: ITEM_COLORS[id], glow });
+  }
+  function drawArm(painter, camera, { world: world2, player: player2, armSway, inventory: inventory2 }) {
+    const light = world2.lightAt(...camera.position);
+    const surface = material(light, 0, BUBBLES2);
+    const hit = Math.sin(player2.armSwing * Math.PI);
+    const sway = armSway.offset;
+    drawSleeve(painter, camera, hit, sway, surface);
+    const id = inventory2.selectedItem;
+    if (!id) return;
+    const { heldTool } = inventory2;
+    if (heldTool || id === ROD) drawHeldTool(painter, heldTool, camera, hit, sway, surface);
+    else if (inventory2.isAvailable(id)) drawHeldBlock(painter, id, camera, hit, sway, light);
+  }
+
+  // src/render/models/eyes.js
+  var APART = 0.22;
+  function drawEyes(painter, corners, light, { isClosed, y, size, front }) {
+    const surface = material(light);
+    const height = isClosed ? 0.03 : size * 1.25;
+    for (const x of [0.5 - APART, 0.5 + APART]) {
+      painter.ball(
+        corners,
+        WHITE,
+        surface,
+        [x - size * 0.5, y - height * 0.5, front],
+        [size, height, 0.12]
+      );
+      if (isClosed) continue;
+      painter.ball(
+        corners,
+        DARK,
+        surface,
+        [x - size * 0.27, y - height * 0.3, front + 0.07],
+        [size * 0.54, height * 0.6, 0.08]
+      );
+    }
+  }
+
+  // src/render/models/critter-model.js
+  function drawCritter(painter, corners, critter, light) {
+    const surface = material(light, 0, 1);
+    const { color } = critter;
+    painter.box(corners, color, surface);
+    painter.pill(corners, STEM, surface, [-0.05, 0.8, -0.05], [1.1, 0.27, 1.1]);
+    painter.pill(corners, STEM, surface, [0.1, 0.62, 0.86], [0.16, 0.3, 0.16]);
+    painter.pill(corners, STEM, surface, [0.72, 0.55, 0.86], [0.14, 0.35, 0.16]);
+    painter.pill(corners, color, surface, [0.46, 1.02, 0.46], [0.07, 0.25, 0.07]);
+    painter.ball(corners, ITEM_COLORS[LEAF], surface, [0.42, 1.2, 0.34], [0.36, 0.1, 0.2]);
+    drawEyes(painter, corners, light, {
+      isClosed: critter.isBlinking,
+      y: 0.45,
+      size: 0.2,
+      front: 0.93
+    });
+    painter.pill(corners, DARK, surface, [0.43, 0.22, 0.96], [0.14, 0.06, 0.05]);
+    for (const x of [0.12, 0.6]) {
+      painter.ball(corners, color, surface, [x, -0.05, 0.7], [0.28, 0.16, 0.42]);
+    }
+  }
+
+  // src/render/models/droplet-models.js
+  var SAP_BALL_SIZE = 0.34;
+  var box2 = createBox();
+  function drawSapBall(painter, { position }, { world: world2, clock: clock2 }) {
+    for (let corner = 0; corner < 8; corner++) {
+      const sides = cornerSides(corner);
+      for (let axis = 0; axis < 3; axis++) {
+        const wobble = 1 + 0.18 * Math.sin(clock2.time * 19 + axis * 2);
+        box2[corner * 3 + axis] = position[axis] + (sides[axis] - 0.5) * SAP_BALL_SIZE * wobble;
+      }
+    }
+    painter.ball(box2, SAP_COLOR, material(world2.lightAt(...position), 0.35));
+  }
+  function drawDroplet(painter, droplet, { world: world2 }) {
+    const { position, velocity } = droplet;
+    const size = droplet.size * Math.min(1, droplet.life * 3);
+    const stretch = Math.min(0.12, Math.hypot(...velocity) * 0.012);
+    for (let corner = 0; corner < 8; corner++) {
+      const [isRight, isTop, isFront] = cornerSides(corner);
+      const end = isTop - 0.5;
+      box2[corner * 3] = position[0] + (isRight - 0.5) * size + end * velocity[0] * stretch * 0.2;
+      box2[corner * 3 + 1] = position[1] + end * (size + Math.abs(velocity[1]) * stretch * 0.1);
+      box2[corner * 3 + 2] = position[2] + (isFront - 0.5) * size + end * velocity[2] * stretch * 0.2;
+    }
+    painter.ball(box2, droplet.color, material(world2.lightAt(...position)));
+  }
+
+  // src/render/block-tints.js
+  var LEAF_TINT = {
+    color: [0.72, 0.3, 0.03],
+    base: 0.35,
+    range: 0.35,
+    scaleX: 0.13,
+    scaleZ: 0.11,
+    shift: 2
+  };
+  var MOSS_TINT = {
+    color: [0.62, 1.05, 0.7],
+    base: 0.4,
+    range: 0.35,
+    scaleX: 0.21,
+    scaleZ: 0.17,
+    shift: 1
+  };
+  function tintedBlockColor(id, x, z) {
+    const color = ITEM_COLORS[id];
+    if (id === LEAF) {
+      const { base, range, scaleX, scaleZ, shift } = LEAF_TINT;
+      const amount = base + range * Math.sin(x * scaleX + shift) * Math.sin(z * scaleZ);
+      return mixColor(color, LEAF_TINT.color, amount);
+    }
+    if (id === MOSS) {
+      const { base, range, scaleX, scaleZ, shift } = MOSS_TINT;
+      const tinted = color.map((value, i) => value * MOSS_TINT.color[i]);
+      const amount = base + range * Math.sin(x * scaleX) * Math.sin(z * scaleZ + shift);
+      return mixColor(color, tinted, amount);
+    }
+    return color;
+  }
+
+  // src/render/models/falling-column-model.js
+  var box3 = createBox();
+  function shapeBlock(column, level, time) {
+    const stretch = Math.min(column.speed * 6e-3, 0.09);
+    const halfWidth = 0.5 - stretch * 0.6;
+    for (let corner = 0; corner < 8; corner++) {
+      const [isRight, isTop, isFront] = cornerSides(corner);
+      const sway = stretch * 0.5 * Math.sin(time * 17 + (level + isTop) * 1.3 + column.x);
+      box3[corner * 3] = column.x + 0.5 + (isRight * 2 - 1) * halfWidth + sway;
+      box3[corner * 3 + 1] = column.y + level + isTop * (1 + stretch) - stretch * 0.5;
+      box3[corner * 3 + 2] = column.z + 0.5 + (isFront * 2 - 1) * halfWidth + sway;
+    }
+  }
+  function drawFallingColumn(painter, column, { world: world2, clock: clock2 }) {
+    const x = column.x + 0.5;
+    const z = column.z + 0.5;
+    column.ids.forEach((id, level) => {
+      shapeBlock(column, level, clock2.time);
+      const light = world2.lightAt(x, column.y + level + 0.5, z);
+      drawBlock(painter, box3, light, {
+        id,
+        color: tintedBlockColor(isOre(id) ? BASALT : id, x, z),
+        glow: id === LANTERN ? LANTERN_GLOW : 0
+      });
+      if (isOre(id)) {
+        const surface = material(light, 0.2);
+        painter.box(box3, ITEM_COLORS[id], surface, [-0.02, 0.3, -0.02], [1.04, 0.3, 1.04]);
+      }
+    });
+  }
+
+  // src/render/models/foes/golem.js
+  function drawGolem(painter, corners, foe, light) {
+    const surface = material(light, 0.1, 1);
+    const rock = ITEM_COLORS[BASALT];
+    painter.box(corners, foe.color, surface);
+    painter.box(corners, ITEM_COLORS[MOSS], surface, [-0.04, 0.86, -0.04], [1.08, 0.2, 1.08]);
+    painter.box(corners, rock, surface, [-0.03, 0.08, -0.03], [1.06, 0.2, 1.06]);
+    painter.pill(corners, DARK, surface, [0.16, 0.5, 0.95], [0.68, 0.24, 0.08]);
+    for (const x of [0.24, 0.6]) {
+      painter.box(corners, GLOW, material(light, 1.2), [x, 0.55, 1], [0.16, 0.12, 0.05]);
+    }
+    painter.box(corners, DARK, surface, [0.3, 0.32, 0.97], [0.4, 0.08, 0.05]);
+    const lift = foe.isOnGround ? 0 : 0.28;
+    for (const x of [-0.36, 1.02]) {
+      painter.box(corners, rock, surface, [x, 0.05 + lift, 0.2], [0.34, 0.42, 0.6]);
+      painter.box(corners, foe.color, surface, [x + 0.05, 0.4 + lift, 0.28], [0.24, 0.3, 0.4]);
+    }
+    for (const x of [0.12, 0.56]) {
+      painter.box(corners, rock, surface, [x, -0.05, 0.1], [0.32, 0.14, 0.85]);
+    }
+  }
+
+  // src/render/models/foes/moth.js
+  var FRONT_WING = { startWidth: 0.22, endWidth: 0.5, depth: 0.04, overhang: 0.04 };
+  var BACK_WING = { startWidth: 0.16, endWidth: 0.34, depth: 0.04, overhang: 0.03 };
+  function drawWings(painter, foe, side, flap, surface) {
+    const { heading } = foe;
+    const right = [Math.cos(heading), 0, -Math.sin(heading)];
+    const forward = [Math.sin(heading), 0, Math.cos(heading)];
+    const center = [...foe.center];
+    const base = center.map((value, i) => value + right[i] * side * 0.1);
+    const frontTip = center.map(
+      (value, i) => value + right[i] * side * 0.72 + forward[i] * 0.12 + (i === 1 ? flap : 0)
+    );
+    const backTip = center.map(
+      (value, i) => value + right[i] * side * 0.5 - forward[i] * 0.25 + (i === 1 ? flap * 0.6 : 0)
+    );
+    const front = boxBetween(base, frontTip, forward, FRONT_WING);
+    painter.pill(front, ITEM_COLORS[LEAF], surface);
+    const back = boxBetween(base, backTip, forward, BACK_WING);
+    painter.pill(back, ITEM_COLORS[MOSS], surface);
+  }
+  function drawMoth(painter, corners, foe, light) {
+    const surface = material(light, 0.1, 1);
+    const bright = material(light, 0.55, 1);
+    painter.pill(corners, foe.color, bright, [0.22, 0.1, 0.05], [0.56, 0.7, 0.95]);
+    painter.ball(corners, GLOW, material([1, 1], 1), [0.28, 0.05, -0.35], [0.44, 0.44, 0.6]);
+    for (const x of [0.24, 0.52]) {
+      painter.ball(corners, DARK, surface, [x, 0.5, 0.86], [0.24, 0.28, 0.16]);
+      painter.pill(corners, DARK, surface, [x + 0.08, 0.78, 0.86], [0.06, 0.5, 0.06]);
+    }
+    const flap = Math.sin(foe.age * 24) * 0.42 + 0.12;
+    for (const side of [-1, 1]) drawWings(painter, foe, side, flap, bright);
+  }
+
+  // src/render/models/foes/roll.js
+  var STARS = 3;
+  function drawFace(painter, corners, foe, light, surface) {
+    const isWarning = foe.state === WARNING;
+    painter.ball(corners, foe.color, surface, [0.22, 0.2, 0.72], [0.56, 0.5, 0.36]);
+    for (const x of [0.32, 0.56]) {
+      painter.ball(
+        corners,
+        isWarning ? GLOW : WHITE,
+        material(light, isWarning ? 1 : 0),
+        [x, 0.44, 1],
+        [0.13, foe.state === DIZZY ? 0.05 : 0.16, 0.08]
+      );
+      if (!isWarning) {
+        painter.ball(corners, DARK, surface, [x + 0.03, 0.47, 1.05], [0.07, 0.08, 0.05]);
+      }
+    }
+  }
+  function drawStars(painter, corners, light, time) {
+    for (let i = 0; i < STARS; i++) {
+      const angle = time * 5 + i * 2.1;
+      painter.ball(
+        corners,
+        GLOW,
+        material(light, 1),
+        [0.44 + Math.cos(angle) * 0.45, 1.15, 0.44 + Math.sin(angle) * 0.45],
+        [0.12, 0.12, 0.12]
+      );
+    }
+  }
+  function drawRoll(painter, corners, foe, light, time) {
+    const surface = material(light, 0.1, 1);
+    painter.ball(corners, foe.color, surface);
+    for (const x of [0.1, 0.42, 0.74]) {
+      painter.ball(corners, RING, surface, [x, 0, 0], [0.16, 1.03, 1.03]);
+    }
+    if (foe.state === CHARGING) return;
+    drawFace(painter, corners, foe, light, surface);
+    if (foe.state === DIZZY) drawStars(painter, corners, light, time);
+  }
+
+  // src/render/models/foes/spike.js
+  var SPIKE_COLOR = hexToLinear("#d9cdb0");
+  var SPIKES = [
+    [0.4, 0.92, 0.4],
+    [0.02, 0.6, 0.4],
+    [0.78, 0.6, 0.4],
+    [0.4, 0.62, 0.02],
+    [0.12, 0.86, 0.2],
+    [0.68, 0.86, 0.2]
+  ];
+  function drawSpike(painter, corners, foe, light) {
+    const surface = material(light, 0.1, 1);
+    painter.pill(corners, foe.color, surface);
+    for (const place of SPIKES) painter.ball(corners, SPIKE_COLOR, surface, place, [0.2, 0.3, 0.2]);
+    drawEyes(painter, corners, light, { isClosed: foe.isBlinking, y: 0.45, size: 0.22, front: 0.84 });
+    for (const x of [0.14, 0.56]) {
+      painter.pill(corners, DARK, surface, [x, 0.6, 0.9], [0.3, 0.07, 0.1]);
+    }
+    painter.pill(corners, DARK, surface, [0.32, 0.16, 0.93], [0.36, 0.1, 0.07]);
+    for (const x of [0.38, 0.54]) {
+      painter.ball(corners, WHITE, surface, [x, 0.2, 0.97], [0.09, 0.08, 0.05]);
+    }
+  }
+
+  // src/render/models/foes/spit.js
+  var LEAVES = [
+    [-0.14, 0.36],
+    [0.86, 0.36],
+    [0.36, -0.14],
+    [0.36, 0.86]
+  ];
+  function drawSpit(painter, corners, foe, light, time) {
+    const surface = material(light, 0.1, 1);
+    const isAboutToSpit = foe.thinkIn < 0.45 && foe.isOnGround;
+    const swell = isAboutToSpit ? 0.07 * Math.sin(time * 30) : 0;
+    painter.pill(corners, foe.color, surface, [-swell, 0, -swell], [1 + 2 * swell, 1, 1 + 2 * swell]);
+    painter.pill(corners, RING, surface, [0.06, 0.86, 0.06], [0.88, 0.18, 0.88]);
+    painter.ball(corners, DARK, surface, [0.17, 0.9, 0.17], [0.66, 0.17, 0.66]);
+    painter.ball(corners, SAP_COLOR, material(light, 0.35), [0.27, 0.93, 0.27], [0.46, 0.13, 0.46]);
+    for (const [x, z] of LEAVES) {
+      painter.ball(corners, ITEM_COLORS[LEAF], surface, [x, 0.02, z], [0.28, 0.13, 0.28]);
+    }
+    drawEyes(painter, corners, light, { isClosed: foe.isBlinking, y: 0.5, size: 0.16, front: 0.9 });
+    painter.pill(corners, DARK, surface, [0.42, 0.3, 0.95], [0.16, 0.05, 0.05]);
+  }
+
+  // src/render/models/foes/stick.js
+  var SUCKERS = [
+    [-0.2, 0.1],
+    [0.9, 0.1],
+    [-0.2, 0.65],
+    [0.9, 0.65],
+    [0.35, -0.22],
+    [0.35, 0.92]
+  ];
+  function drawStick(painter, corners, foe, light) {
+    const surface = material(light, 0.1, 1);
+    const isClosed = foe.isBlinking;
+    painter.pill(corners, foe.color, surface, [-0.08, 0, -0.08], [1.16, 0.8, 1.16]);
+    for (const [x, z] of SUCKERS) {
+      painter.ball(corners, TEAL, surface, [x, -0.04, z], [0.3, 0.22, 0.3]);
+    }
+    const eyeHeight = isClosed ? 0.07 : 0.58;
+    painter.ball(corners, WHITE, material(light, 0.05), [0.2, 0.3, 0.78], [0.6, eyeHeight, 0.3]);
+    if (isClosed) return;
+    painter.ball(corners, TEAL, surface, [0.34, 0.42, 0.99], [0.32, 0.34, 0.14]);
+    painter.ball(corners, DARK, surface, [0.43, 0.49, 1.07], [0.14, 0.2, 0.09]);
+  }
+
+  // src/render/models/foes/index.js
+  var FOE_MODELS = {
+    spike: drawSpike,
+    spit: drawSpit,
+    roll: drawRoll,
+    moth: drawMoth,
+    stick: drawStick,
+    golem: drawGolem
+  };
+
+  // src/render/models/body-model.js
+  var FAR = 60;
+  var LIT_FUSE_COLOR = [1, 0.9, 0.7];
+  var box4 = createBox();
+  var isFuseFlashing = ({ fuse }) => fuse > 0 && Math.sin(fuse * fuse * -14) > 0;
+  function glowOf(id) {
+    if (id === LANTERN) return LANTERN_GLOW;
+    return id === CRYSTAL ? 0.4 : 0;
+  }
+  function drawLooseBlock(painter, body, light) {
+    const { id } = body;
+    const isFlashing = isFuseFlashing(body);
+    const glow = isFlashing ? 0.8 : glowOf(id);
+    const color = isFlashing ? LIT_FUSE_COLOR : ITEM_COLORS[id];
+    drawBlock(painter, box4, light, { id, color, glow, bandGlow: glow });
+  }
+  function drawBody(painter, body, { world: world2, clock: clock2 }) {
+    const { positions, wobbleOffset, center } = body;
+    for (let i = 0; i < box4.length; i++) box4[i] = positions[i] + wobbleOffset[i % 3];
+    const light = world2.lightAt(center[0], center[1] + 0.3, center[2]);
+    if (body.isFoe) FOE_MODELS[body.species.key](painter, box4, body, light, clock2.time);
+    else if (body.isCreature) drawCritter(painter, box4, body, light);
+    else drawLooseBlock(painter, body, light);
+  }
+  function drawBodies(painter, game2, { onlyNear }) {
+    const { player: player2 } = game2;
+    for (const ball of game2.sapBalls.balls) drawSapBall(painter, ball, game2);
+    for (const body of game2.entities.bodies) {
+      if (onlyNear && !isNear(body.center, player2, FAR)) continue;
+      drawBody(painter, body, game2);
+    }
+    for (const column of game2.fallingBlocks.columns) {
+      if (Math.hypot(column.x - player2.x, column.z - player2.z) > FAR) continue;
+      drawFallingColumn(painter, column, game2);
+    }
+    for (const droplet of game2.particles.droplets) drawDroplet(painter, droplet, game2);
+  }
+
+  // src/render/models/player-model.js
+  var BUBBLES3 = 0.8;
+  var CHEEK = hexToLinear("#ff5a6e");
+  var LIMBS = [
+    [POINT.LEFT_HIP, POINT.LEFT_KNEE, 0.21, 0.18, TROUSERS],
+    [POINT.LEFT_KNEE, POINT.LEFT_FOOT, 0.18, 0.17, CLOTHES],
+    [POINT.RIGHT_HIP, POINT.RIGHT_KNEE, 0.21, 0.18, TROUSERS],
+    [POINT.RIGHT_KNEE, POINT.RIGHT_FOOT, 0.18, 0.17, CLOTHES],
+    [POINT.LEFT_SHOULDER, POINT.LEFT_ELBOW, 0.17, 0.15, CLOTHES],
+    [POINT.LEFT_ELBOW, POINT.LEFT_HAND, 0.15, 0.17, SKIN],
+    [POINT.RIGHT_SHOULDER, POINT.RIGHT_ELBOW, 0.17, 0.15, CLOTHES],
+    [POINT.RIGHT_ELBOW, POINT.RIGHT_HAND, 0.15, 0.17, SKIN]
+  ];
+  function drawLimb(painter, limbs2, [from, to, startWidth, endWidth, color], right, surface) {
+    const start = limbs2.at(from);
+    const end = limbs2.at(to);
+    const length = Math.hypot(...subtract(start, end));
+    const thickness = clamp(Math.sqrt(restDistance(from, to) / (length + 0.01)), 0.6, 1.35);
+    const box5 = boxBetween(start, end, right, {
+      startWidth: startWidth * thickness,
+      endWidth: endWidth * thickness,
+      depth: (startWidth + endWidth) * 0.5 * thickness,
+      overhang: 0.08
+    });
+    painter.pill(box5, color, surface);
+  }
+  function drawTrunk(painter, limbs2, right, surface) {
+    const hips = limbs2.at(POINT.HIPS);
+    const chest = limbs2.at(POINT.CHEST);
+    const body = { startWidth: 0.4, endWidth: 0.5, depth: 0.3, overhang: 0.12 };
+    painter.pill(boxBetween(hips, chest, right, body), CLOTHES, surface);
+    const waist = { startWidth: 0.43, endWidth: 0.44, depth: 0.33, overhang: 0.1 };
+    painter.pill(
+      boxBetween(hips, chest, right, waist),
+      TROUSERS,
+      surface,
+      [0, -0.02, 0],
+      [1, 0.36, 1]
+    );
+  }
+  function headBox(limbs2, right) {
+    const { velocities } = limbs2;
+    const head = limbs2.at(POINT.HEAD);
+    const up = normalize(subtract(head, limbs2.at(POINT.CHEST)));
+    const chest = POINT.CHEST * 3;
+    const lag = [0, 1, 2].map(
+      (axis) => clamp((velocities[axis] - velocities[chest + axis]) * -0.025, -0.12, 0.12)
+    );
+    const box5 = boxBetween(
+      head.map((value, axis) => value - up[axis] * 0.2),
+      head.map((value, axis) => value + up[axis] * 0.24),
+      right,
+      { startWidth: 0.46, endWidth: 0.42, depth: 0.42 }
+    );
+    for (let corner = 0; corner < 8; corner++) {
+      if (!cornerSides(corner)[1]) continue;
+      for (let axis = 0; axis < 3; axis++) box5[corner * 3 + axis] += lag[axis];
+    }
+    return box5;
+  }
+  function drawHead(painter, box5, light, surface, { isLimp, isClosed }) {
+    painter.pill(box5, SKIN, surface);
+    drawEyes(painter, box5, light, { isClosed, y: 0.55, size: 0.2, front: 0.9 });
+    if (isLimp) painter.ball(box5, DARK, surface, [0.4, 0.2, 0.93], [0.2, 0.2, 0.08]);
+    else painter.pill(box5, DARK, surface, [0.4, 0.27, 0.95], [0.2, 0.06, 0.05]);
+    painter.ball(box5, CHEEK, surface, [0.08, 0.3, 0.9], [0.16, 0.12, 0.08]);
+    painter.ball(box5, CHEEK, surface, [0.76, 0.3, 0.9], [0.16, 0.12, 0.08]);
+    painter.pill(box5, STEM, surface, [0.46, 0.95, 0.46], [0.08, 0.25, 0.08]);
+    painter.ball(box5, ITEM_COLORS[MOSS], surface, [0.48, 1.1, 0.36], [0.5, 0.12, 0.28]);
+  }
+  function drawPlayer(painter, { player: player2, limbs: limbs2, ragdoll: ragdoll2, world: world2, clock: clock2 }, { showHead }) {
+    const light = world2.lightAt(player2.x, player2.y + 1, player2.z);
+    const surface = material(light, 0, BUBBLES3);
+    const right = normalize(subtract(limbs2.at(POINT.LEFT_SHOULDER), limbs2.at(POINT.RIGHT_SHOULDER)));
+    for (const limb of LIMBS) drawLimb(painter, limbs2, limb, right, surface);
+    drawTrunk(painter, limbs2, right, surface);
+    if (!showHead) return;
+    const isLimp = ragdoll2.isActive;
+    const isClosed = isLimp || clock2.time % 3.7 < 0.1;
+    drawHead(painter, headBox(limbs2, right), light, surface, { isLimp, isClosed });
+  }
+
+  // src/render/shaders/terrain.js
+  var BLOCK_IDS = Object.entries(BLOCK_ID).map(([name, id]) => `const uint ${name}=${id}u;`).join("");
+  var TERRAIN_VERTEX = `${HEADER}${JELLY_DISPLACEMENT}
+  layout(location = 0) in uvec4 a0;  // x, y, z e face (3 bits) com o canto (o resto)
+  layout(location = 1) in uvec4 a1;  // bloco, canto escuro, luz do céu, luz de blocos
+  layout(location = 2) in uvec4 a2;  // bordas livres e se é a superfície da água
+  uniform mat4 uVP;
+  uniform ivec3 uOrg;
+  out vec3 vW, vR;
+  out vec2 vUv;
+  out vec3 vLt;
+  flat out uint vF, vB, vE;
+  void main() {
+    ivec3 n = uOrg+ivec3(a0.xyz);
+    vec3 p = vec3(n);
+    vR = p;
+    vF = a0.w&7u;
+    uint c = a0.w>>3;
+    vUv = vec2((c == 1u || c == 2u) ? 1. : 0., c >= 2u ? 1. : 0.);
+    p += disp(n);
+    // a superfície da água fica um pouco mais baixa e faz ondas
+    if (a2.y>0u) p.y += -.13+.045*sin(uT2*1.9+vR.x*1.1)+.045*sin(uT2*1.5+vR.z*1.3);
+    vB = a1.x;
+    vE = a2.x;
+    vLt = vec3(float(a1.y)/3., float(a1.z)/224., float(a1.w)/224.);
+    vW = p;
+    gl_Position = uVP*vec4(p, 1.);
+  }`;
+  var TERRAIN_FRAGMENT = `${HEADER}${LIGHTING}
+  in vec3 vW, vR;
+  in vec2 vUv;
+  in vec3 vLt;
+  flat in uint vF, vB, vE;
+  out vec4 o;
+  ${BLOCK_IDS}
+  const vec3 C[${ITEM_COLORS.length}] = vec3[](${ITEM_COLORS.map(toGlslVec3).join(", ")});  // cor de cada bloco
+
+  void main() {
+    // de que lado do bloco estamos: ax é o eixo da face e sg o sentido
+    int ax = int(vF>>1u);
+    float sg = (vF&1u) == 0u ? 1. : -1.;
+    vec3 Tn = vec3(0), Bn = vec3(0);
+    Tn[(ax+1)%3] = 1.;
+    Bn[(ax+2)%3] = 1.;
+    vec3 N = normalize(cross(dFdx(vW), dFdy(vW)));
+    vec3 Vw = normalize(uCam-vW);
+    if (dot(N, Vw)<0.) N = -N;
+    // de longe os detalhes somem aos poucos, para a imagem não cintilar
+    float dist = length(uCam-vW), near = 1.-smoothstep(28., 60., dist);
+    bool px = uPx>.5;
+    const float G = 12.;
+    // no visual pixelado, tudo é arredondado para uma grade de 12 pontos por bloco
+    vec3 R = vR;
+    R[ax] -= sg*.46;
+    vec3 tx = floor(R*G);
+    vec2 U = vUv;
+    if (px) {
+      R = (tx+.5)/G;
+      U = (floor(clamp(vUv, 0., .9999)*G)+.5)/G;
+    }
+    vec2 p = vUv*2.-1., pp = U*2.-1.;
+    // arredonda só as bordas que não têm bloco vizinho
+    vec2 e = vec2(p.x<0. ? float(vE&1u) : float((vE>>1u)&1u), p.y<0. ? float((vE>>2u)&1u) : float((vE>>3u)&1u));
+    vec2 bv = smoothstep(.62, 1., abs(p))*sign(p)*mix(vec2(.2), vec2(1.), e)*near*(px ? .4 : 1.);
+    bool wat = vB == WATER;
+    if (wat) bv *= 0.;
+    N = normalize(N+Tn*bv.x+Bn*bv.y);
+    vec3 cell = floor(vR-vec3(ax == 0, ax == 1, ax == 2)*sg*.5);
+    vec3 col = C[vB];
+    float emi = 0., al = 1.;
+    // up sobe pela face; along anda de lado
+    float up = ax == 0 ? U.x : U.y;
+    float along = ax == 0 ? R.z : R.x;
+    // musgo e geada: cobertura em cima, argila escorrendo dos lados
+    if (vB == MOSS || vB == FROST) {
+      vec3 g = C[CLAY];
+      if (ax == 1) {
+        if (sg<0.) col = g;
+      } else {
+        float d = .62+.1*sin(along*6.283)+.09*sin(along*12.566+cell.x*2.+cell.z);
+        col = mix(g, col, (px ? step(d, up) : smoothstep(d-.03, d+.03, up)));
+      }
+      float nn = sin(R.x*${toGlsl(MOSS_TINT.scaleX)})*sin(R.z*${toGlsl(MOSS_TINT.scaleZ)}+${toGlsl(MOSS_TINT.shift)});
+      if (vB == MOSS && (ax == 1 || up>.5)) col = mix(col, col*${toGlslVec3(MOSS_TINT.color)}, ${toGlsl(MOSS_TINT.base)}+${toGlsl(MOSS_TINT.range)}*nn);
+    }
+    if (vB == LEAF) col = mix(col, ${toGlslVec3(LEAF_TINT.color)}, ${toGlsl(LEAF_TINT.base)}+${toGlsl(LEAF_TINT.range)}*sin(R.x*${toGlsl(LEAF_TINT.scaleX)}+${toGlsl(LEAF_TINT.shift)})*sin(R.z*${toGlsl(LEAF_TINT.scaleZ)}));
+    // tronco: anéis em cima e veios dos lados
+    if (vB == LOG) {
+      float s = ax == 1 ? length(pp)*4. : along*4.+sin(R.y*2.)*.3;
+      col *= .82+.3*smoothstep(.2, .8, .5+.5*sin(s*3.1416));
+    }
+    // barril: faixa clara em volta e círculo na tampa
+    if (vB == BARREL) {
+      if (ax != 1) col = mix(col, vec3(.95), smoothstep(.02, .0, abs(up-.5-.05*sin(along*12.566))-.1));
+      else col = mix(col, vec3(.9), smoothstep(.32, .28, length(pp)));
+    }
+    // mola: um anel claro
+    if (vB == SPRING) {
+      float s = length(pp);
+      col = mix(col, vec3(.75, .7, .3), smoothstep(.08, .0, abs(s-.6)-.06)*.8);
+    }
+    // lanterna: brilho que pulsa
+    if (vB == LANTERN) {
+      emi = 1.1+.35*sin(uT*3.+cell.x+cell.z*2.);
+    }
+    // minérios: três manchas coloridas no basalto
+    if (vB >= CRYSTAL && vB <= AMBER) {
+      float d = min(min(length(pp-vec2(-.38, .34))-.3, length(pp-vec2(.42, .1))-.24), length(pp-vec2(-.1, -.48))-.27)+.04*sin(pp.x*9.+pp.y*7.);
+      float k = smoothstep(.05, -.03, d);
+      emi = k*(vB == CRYSTAL ? .5 : vB == AMBER ? .3 : 0.);
+      col = mix(C[BASALT], col*(1.+.6*smoothstep(-.1, -.25, d)), k);
+    }
+    // tábuas e bancada
+    if (vB == PLANK) {
+      float s = fract(up*3.);
+      col *= mix(.68, 1., px ? step(.2, s) : smoothstep(.0, .1, s)*smoothstep(1., .9, s));
+      col *= .94+.12*sin(along*5.+floor(up*3.)*2.);
+    }
+    if (vB == WORKBENCH) {
+      float b = max(abs(pp.x), abs(pp.y));
+      if (ax == 1) col = mix(b>.8 ? C[BITUMEN]*2. : C[PLANK], C[BASALT], step(abs(abs(pp.x)-abs(pp.y)), .12)*step(b, .7));
+      else col = up>.74 ? C[PLANK] : mix(col, C[BITUMEN]*2., step(.72, abs(pp.x)));
+    }
+    // tijolos com as fileiras desencontradas
+    if (vB == BRICK) {
+      float w = floor(up*3.), s = fract(up*3.), q = fract(along*1.5+w*.5);
+      col *= mix(.58, 1., px ? step(.2, s)*step(.1, q) : smoothstep(0., .1, s)*smoothstep(1., .9, s)*smoothstep(0., .06, q)*smoothstep(1., .94, q));
+    }
+    // manchinhas do visual pixelado
+    float m = max(abs(p.x), abs(p.y));
+    if (px) {
+      float a = h13(tx+17.), b = h13(floor(tx/vec3(3., 2., 3.))+5.);
+      float t = floor((a*.65+b*.35)*5.)/4.;
+      col *= mix(1., .8+.36*t, near*(vB == LANTERN ? .3 : wat ? .45 : 1.));
+      if (vB == MOSS && ax == 1 && sg>0. && a>.975) col = mix(col, h13(tx+2.)>.5 ? vec3(.85, .55, .12) : vec3(.45, .05, .03), near);  // folhinhas caídas
+      if (vB == CLAY && a>.95) col *= mix(1., 1.7, near);
+      if (vB == LEAF && a<.16) col *= mix(1., .6, near);
+      if (vB == BASALT && b>.72) col *= mix(1., .82, near);
+    }
+    // visual liso: bordas claras e bolhas dentro da gelatina
+    if (!wat && !px) {
+      col *= mix(.88, 1.22, m*m*m*near);
+      vec3 q = (vR-Vw*.42)*2.3, ci = floor(q), f = fract(q)-.5;
+      float r = .08+.22*h13(ci+7.);
+      f += (vec3(h13(ci), h13(ci+3.1), h13(ci+5.7))-.5)*.4;
+      float l = length(f);
+      float bub = h13(ci+11.)>.55 ? 1. : 0.;
+      col *= 1.+bub*near*(.42*smoothstep(r, r*.55, l)-.12*smoothstep(r*.6, r*.2, l));
+    }
+    // vidro e água deixam ver através; mais opacos quando vistos de lado
+    float fr = pow(1.-max(dot(N, Vw), 0.), 3.);
+    if (vB == GLASS) {
+      al = .3+.6*fr+.35*smoothstep(.8, 1., m);
+    }
+    if (wat) {
+      N = normalize(N+.12*vec3(sin(vR.x*2.3+uT*1.6)+sin(vR.z*3.1-uT), 0., cos(vR.z*2.1+uT*1.3)+sin(vR.x*2.9+uT*.7)));
+      al = .7+.28*fr;
+    }
+    float ao = mix(.42, 1., vLt.x);
+    o = vec4(outc(jelly(col, N, vW, ao, vLt.y, vLt.z, emi)), al);
+  }`;
+
+  // src/render/shadow-map.js
+  var RADIUS2 = 38;
+  var DEPTH2 = 75;
+  function shadowMatrix(lightDirection, center) {
+    const forward = lightDirection.map((value) => -value);
+    const right = normalize(cross(forward, [0, 1, 0.01]));
+    const up = cross(right, forward);
+    const texel = 2 * RADIUS2 / SHADOW_MAP_SIZE;
+    const across = Math.round(dot(center, right) / texel) * texel;
+    const along = Math.round(dot(center, up) / texel) * texel;
+    const away = dot(center, forward);
+    return new Float32Array([
+      right[0] / RADIUS2,
+      up[0] / RADIUS2,
+      forward[0] / DEPTH2,
+      0,
+      right[1] / RADIUS2,
+      up[1] / RADIUS2,
+      forward[1] / DEPTH2,
+      0,
+      right[2] / RADIUS2,
+      up[2] / RADIUS2,
+      forward[2] / DEPTH2,
+      0,
+      -across / RADIUS2,
+      -along / RADIUS2,
+      -away / DEPTH2,
+      1
+    ]);
+  }
+  var ShadowMap = class {
+    /** Reserva a textura e a prepara para receber só distâncias, sem cores. */
+    constructor(gl2) {
+      this.gl = gl2;
+      this.texture = gl2.createTexture();
+      this.bind();
+      const size = SHADOW_MAP_SIZE;
+      const format = gl2.DEPTH_COMPONENT;
+      gl2.texImage2D(
+        gl2.TEXTURE_2D,
+        0,
+        gl2.DEPTH_COMPONENT24,
+        size,
+        size,
+        0,
+        format,
+        gl2.UNSIGNED_INT,
+        null
+      );
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_MIN_FILTER, gl2.LINEAR);
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_MAG_FILTER, gl2.LINEAR);
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_WRAP_S, gl2.CLAMP_TO_EDGE);
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_WRAP_T, gl2.CLAMP_TO_EDGE);
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_COMPARE_MODE, gl2.COMPARE_REF_TO_TEXTURE);
+      gl2.texParameteri(gl2.TEXTURE_2D, gl2.TEXTURE_COMPARE_FUNC, gl2.LEQUAL);
+      this.framebuffer = gl2.createFramebuffer();
+      gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.framebuffer);
+      gl2.framebufferTexture2D(gl2.FRAMEBUFFER, gl2.DEPTH_ATTACHMENT, gl2.TEXTURE_2D, this.texture, 0);
+      gl2.drawBuffers([gl2.NONE]);
+      gl2.readBuffer(gl2.NONE);
+      gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+    }
+    /** Deixa a foto pronta para os shaders lerem. */
+    bind() {
+      const { gl: gl2 } = this;
+      gl2.activeTexture(gl2.TEXTURE0 + SHADOW_UNIT);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+    }
+    /** Tira uma foto nova; `drawAll` desenha tudo o que faz sombra. */
+    capture(drawAll) {
+      const { gl: gl2 } = this;
+      gl2.bindTexture(gl2.TEXTURE_2D, null);
+      gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.framebuffer);
+      gl2.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+      gl2.clear(gl2.DEPTH_BUFFER_BIT);
+      gl2.enable(gl2.POLYGON_OFFSET_FILL);
+      gl2.polygonOffset(1.5, 3);
+      gl2.disable(gl2.CULL_FACE);
+      drawAll();
+      gl2.disable(gl2.POLYGON_OFFSET_FILL);
+      gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+      gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+    }
+  };
+
+  // src/render/shaders/sky.js
+  var SKY_VERTEX = `${HEADER}
+  out vec2 p;
+  void main() {
+    p = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.);
+    gl_Position = vec4(p, 1., 1.);
+  }`;
+  var SKY_FRAGMENT = `${HEADER}
+  in vec2 p;
+  out vec4 o;
+  uniform vec3 uR, uU, uF;    // direita, cima e frente da câmera
+  uniform vec3 uTop, uHor;    // cor do alto do céu e do horizonte
+  uniform vec3 uSun;          // direção do sol
+  uniform float uT, uNight;   // tempo de jogo e quanto é noite (0 a 1)
+  uniform vec2 uCamXZ;        // posição da câmera, para as nuvens passarem
+
+  // sorteio que depende só da posição
+  float h(vec2 p) {
+    vec3 q = fract(vec3(p.xyx)*.1031);
+    q += dot(q, q.yzx+33.33);
+    return fract((q.x+q.y)*q.z);
+  }
+
+  // sorteio suavizado, que forma manchas em vez de pontos
+  float n(vec2 x) {
+    vec2 i = floor(x), f = fract(x);
+    f = f*f*(3.-2.*f);
+    return mix(mix(h(i), h(i+vec2(1, 0)), f.x), mix(h(i+vec2(0, 1)), h(i+vec2(1, 1)), f.x), f.y);
+  }
+
+  void main() {
+    vec3 d = normalize(uF+p.x*uR+p.y*uU);
+    float y = d.y;
+    vec3 c = mix(uHor, uTop, pow(clamp(y, 0., 1.), .55));
+    // sol com a borda tremendo
+    float s = dot(d, uSun);
+    float w = .0016*sin(uT*3.+atan(d.y-uSun.y, d.x-uSun.x+d.z-uSun.z)*3.);
+    c += vec3(1., .6, .25)*pow(max(s, 0.), 12.)*.28*(1.-uNight);
+    c = mix(c, vec3(2.2, 1.7, .8), smoothstep(.9945, .9957, s+w));
+    // lua, do lado oposto do sol
+    float m = dot(d, -uSun);
+    c = mix(c, vec3(.75, 1.1, 1.05), smoothstep(.9965, .9972, m+w));
+    // estrelas
+    if (uNight>.01 && y>0.) {
+      vec2 q = d.xz/(y+.35)*70.;
+      vec2 i = floor(q);
+      float k = h(i);
+      if (k>.965) c += uNight*smoothstep(.35, .0, length(fract(q)-.5))*(.5+.5*sin(uT*2.+k*900.))*vec3(1., .95, .8);
+    }
+    // nuvens
+    if (y>.03) {
+      vec2 q = (d.xz/y*3.+uCamXZ*.012)*.55+uT*.015;
+      float f = n(q)*.62+n(q*2.1+4.)*.28+n(q*4.3)*.1;
+      float a = smoothstep(.55, .62, f);
+      vec3 cc = mix(uHor*1.05+.12*(1.-uNight), uTop, .12+.35*smoothstep(.6, .85, f));
+      c = mix(c, cc, a*smoothstep(.03, .22, y)*.85);
+    }
+    c = c/(1.+c*.22)*1.1;
+    o = vec4(pow(c, vec3(1./2.2)), 1.);
+  }`;
+
+  // src/render/sky.js
+  var Sky = class {
+    /** Prepara o shader. */
+    constructor(gl2) {
+      this.gl = gl2;
+      this.program = createProgram(gl2, SKY_VERTEX, SKY_FRAGMENT);
+      this.vertexArray = gl2.createVertexArray();
+    }
+    /** Pinta o fundo; tudo o que vier depois fica na frente. */
+    draw(sky, camera, aspect, { clock: clock2, dayCycle: dayCycle2 }) {
+      const { gl: gl2 } = this;
+      const { program, uniforms } = this.program;
+      const { halfHeight } = camera;
+      gl2.depthMask(false);
+      gl2.disable(gl2.DEPTH_TEST);
+      gl2.useProgram(program);
+      gl2.uniform3fv(
+        uniforms.uR,
+        camera.right.map((value) => value * halfHeight * aspect)
+      );
+      gl2.uniform3fv(
+        uniforms.uU,
+        camera.up.map((value) => value * halfHeight)
+      );
+      gl2.uniform3fv(uniforms.uF, camera.forward);
+      gl2.uniform3fv(uniforms.uTop, sky.topColor);
+      gl2.uniform3fv(uniforms.uHor, sky.horizonColor);
+      gl2.uniform3fv(uniforms.uSun, sky.sunDirection);
+      gl2.uniform1f(uniforms.uT, clock2.time);
+      gl2.uniform1f(uniforms.uNight, 1 - dayCycle2.daylight);
+      gl2.uniform2f(uniforms.uCamXZ, camera.position[0], camera.position[2]);
+      gl2.bindVertexArray(this.vertexArray);
+      gl2.drawArrays(gl2.TRIANGLES, 0, 3);
+      gl2.enable(gl2.DEPTH_TEST);
+      gl2.depthMask(true);
+    }
+  };
+
+  // src/render/sky-light.js
+  var HORIZON = -0.03;
+  var NIGHT = { top: [0.012, 0.012, 0.055], horizon: [0.03, 0.03, 0.1], light: [0.13, 0.19, 0.3] };
+  var DAY = { top: [0.15, 0.4, 0.62], horizon: [0.78, 0.79, 0.72], light: [1.25, 1.1, 0.88] };
+  var SUNSET = { horizon: [1, 0.42, 0.3], light: [1.3, 0.6, 0.32] };
+  var AMBIENT = { night: [0.075, 0.085, 0.17], day: [0.5, 0.6, 0.68] };
+  function directLight(height) {
+    if (height <= HORIZON) {
+      const strength2 = smoothstep(-HORIZON, 0.2, -height);
+      return NIGHT.light.map((value) => value * strength2);
+    }
+    const strength = smoothstep(HORIZON, 0.18, height);
+    const color = mixColor(SUNSET.light, DAY.light, smoothstep(0.05, 0.4, height));
+    return color.map((value) => value * strength);
+  }
+  function describeSky(dayCycle2) {
+    const { daylight } = dayCycle2;
+    const sun = dayCycle2.sunDirection();
+    const height = sun[1];
+    const sunset = Math.max(0, 1 - Math.abs(height) / 0.32) * 0.8;
+    return {
+      sunDirection: sun,
+      lightDirection: height > HORIZON ? sun : sun.map((value) => -value),
+      lightColor: directLight(height),
+      topColor: mixColor(NIGHT.top, DAY.top, daylight),
+      horizonColor: mixColor(
+        mixColor(NIGHT.horizon, DAY.horizon, daylight),
+        SUNSET.horizon,
+        sunset * smoothstep(-0.25, 0.05, height)
+      ),
+      ambientColor: mixColor(AMBIENT.night, AMBIENT.day, daylight)
+    };
+  }
+
+  // src/render/visibility.js
+  var MARGIN2 = 1;
+  function isChunkVisible(planes, chunk) {
+    const startX = chunk.cx * CHUNK_SIZE;
+    const startZ = chunk.cz * CHUNK_SIZE;
+    for (const [a, b, c, d] of planes) {
+      const x = a > 0 ? startX + CHUNK_SIZE + MARGIN2 : startX - MARGIN2;
+      const y = b > 0 ? WORLD_HEIGHT : 0;
+      const z = c > 0 ? startZ + CHUNK_SIZE + MARGIN2 : startZ - MARGIN2;
+      if (a * x + b * y + c * z + d < 0) return false;
+    }
+    return true;
+  }
+
+  // src/render/renderer.js
+  var MAX_PIXEL_RATIO = 1.5;
+  var UNDERWATER_VIEW = 20;
+  var UNDERWATER_COLOR = [0.05, 0.25, 0.6];
+  var MIN_PLAYER_DISTANCE = 1.1;
+  var Renderer = class {
+    /** A câmera está com a cabeça dentro da água. */
+    isUnderwater = false;
+    /** `chunkRenderer` já traz os pedaços do mundo prontos. */
+    constructor(gl2, game2, chunkRenderer2) {
+      this.gl = gl2;
+      this.game = game2;
+      this.chunkRenderer = chunkRenderer2;
+      this.terrainProgram = createProgram(gl2, TERRAIN_VERTEX, TERRAIN_FRAGMENT);
+      this.terrainShadowProgram = createProgram(gl2, TERRAIN_VERTEX, DEPTH_ONLY_FRAGMENT);
+      this.painter = new ModelPainter(gl2);
+      this.jellyTexture = new JellyTexture(gl2);
+      this.shadowMap = new ShadowMap(gl2);
+      this.sky = new Sky(gl2);
+      this.outline = new BlockOutline(gl2);
+    }
+    /** Desenha o jogo como está agora. No menu (`isPlaying` falso) não há mão nem contorno. */
+    render(dt, isPlaying) {
+      const { gl: gl2, game: game2 } = this;
+      if (!this.#fitCanvas()) return;
+      const { camera, dayCycle: dayCycle2, field: field2, clock: clock2, player: player2, options: options2 } = game2;
+      camera.follow(dt);
+      dayCycle2.updateDaylight();
+      const sky = describeSky(dayCycle2);
+      const worldToLight = shadowMatrix(sky.lightDirection, [player2.x, player2.y, player2.z]);
+      this.jellyTexture.update(field2, clock2);
+      this.shadowMap.bind();
+      gl2.enable(gl2.DEPTH_TEST);
+      gl2.disable(gl2.BLEND);
+      if (options2.shadows) this.shadowMap.capture(() => this.#drawShadows(worldToLight));
+      const frame2 = this.#startFrame(dt, sky, worldToLight);
+      this.sky.draw(sky, camera, frame2.aspect, game2);
+      const chunks = this.#findVisibleChunks(frame2.worldToScreen);
+      this.#drawTerrain(frame2, chunks);
+      this.#drawModels(frame2);
+      if (isPlaying && game2.aim.block) {
+        this.outline.draw(game2.aim.block.block, field2, frame2.worldToScreen);
+      }
+      this.#drawClearBlocks(frame2, chunks);
+      if (isPlaying && camera.isFirstPerson && !game2.ragdoll.isActive) this.#drawArm(frame2);
+      gl2.bindVertexArray(null);
+    }
+    /** Acompanha o tamanho da janela; devolve `false` se não há onde desenhar. */
+    #fitCanvas() {
+      const { canvas } = this.gl;
+      const ratio = Math.min(devicePixelRatio || 1, MAX_PIXEL_RATIO);
+      const width = Math.round(innerWidth * ratio);
+      const height = Math.round(innerHeight * ratio);
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      return width > 0 && height > 0;
+    }
+    /** Desenha, do ponto de vista da luz, tudo o que faz sombra. */
+    #drawShadows(worldToLight) {
+      const { gl: gl2, game: game2, terrainShadowProgram } = this;
+      setTerrainInputs(gl2, terrainShadowProgram, worldToLight, game2);
+      const planes = viewPlanes(worldToLight);
+      for (const chunk of game2.world.chunks.values()) {
+        if (chunk.opaqueMesh && isChunkVisible(planes, chunk)) {
+          this.chunkRenderer.drawOpaque(terrainShadowProgram, chunk);
+        }
+      }
+      this.painter.startShadows(worldToLight);
+      drawBodies(this.painter, game2, { onlyNear: true });
+      drawPlayer(this.painter, game2, { showHead: true });
+    }
+    /** Limpa a tela e junta o que todas as partes do quadro precisam saber. */
+    #startFrame(dt, sky, worldToLight) {
+      const { gl: gl2, game: game2 } = this;
+      const { camera, world: world2 } = game2;
+      const { width, height } = gl2.canvas;
+      gl2.viewport(0, 0, width, height);
+      gl2.clear(gl2.DEPTH_BUFFER_BIT);
+      camera.widenWithSpeed(dt);
+      this.isUnderwater = world2.isWaterAt(...camera.position);
+      const aspect = width / height;
+      return {
+        sky,
+        aspect,
+        eye: camera.position,
+        fog: this.#describeFog(sky),
+        shadowMatrix: worldToLight,
+        worldToScreen: camera.worldToScreen(aspect)
+      };
+    }
+    /** Neblina que esconde o fim do mundo; dentro da água é azul e bem mais perto. */
+    #describeFog(sky) {
+      const { options: options2, dayCycle: dayCycle2 } = this.game;
+      if (!this.isUnderwater) {
+        return { distance: options2.viewDistance * CHUNK_SIZE - 4, color: sky.horizonColor };
+      }
+      const brightness = 0.15 + 0.85 * dayCycle2.daylight;
+      return { distance: UNDERWATER_VIEW, color: UNDERWATER_COLOR.map((v) => v * brightness) };
+    }
+    /** Pedaços do mundo que aparecem na tela, do mais perto para o mais longe. */
+    #findVisibleChunks(worldToScreen) {
+      const { world: world2, camera } = this.game;
+      const [eyeX, , eyeZ] = camera.position;
+      const planes = viewPlanes(worldToScreen);
+      const found = [];
+      for (const chunk of world2.chunks.values()) {
+        if (!chunk.opaqueMesh && !chunk.clearMesh) continue;
+        if (!isChunkVisible(planes, chunk)) continue;
+        const x = chunk.cx * CHUNK_SIZE + CHUNK_SIZE / 2 - eyeX;
+        const z = chunk.cz * CHUNK_SIZE + CHUNK_SIZE / 2 - eyeZ;
+        found.push({ chunk, distance: x ** 2 + z ** 2 });
+      }
+      return found.sort((a, b) => a.distance - b.distance).map(({ chunk }) => chunk);
+    }
+    /** Blocos fechados. */
+    #drawTerrain(frame2, chunks) {
+      const { gl: gl2 } = this;
+      this.#startTerrain(frame2);
+      gl2.enable(gl2.CULL_FACE);
+      for (const chunk of chunks) this.chunkRenderer.drawOpaque(this.terrainProgram, chunk);
+      gl2.disable(gl2.CULL_FACE);
+    }
+    /** Prepara o shader do terreno para a tela. */
+    #startTerrain(frame2) {
+      const { gl: gl2, game: game2, terrainProgram } = this;
+      setTerrainInputs(gl2, terrainProgram, frame2.worldToScreen, game2);
+      setLightInputs(gl2, terrainProgram, frame2, game2);
+    }
+    /** Corpos soltos e, se a câmera estiver fora dele, o jogador. */
+    #drawModels(frame2) {
+      const { gl: gl2, game: game2, painter } = this;
+      const { camera, ragdoll: ragdoll2 } = game2;
+      painter.startColors(frame2.worldToScreen);
+      setLightInputs(gl2, painter.colorProgram, frame2, game2);
+      drawBodies(painter, game2, { onlyNear: false });
+      if (!camera.isFirstPerson) {
+        if (camera.distance > MIN_PLAYER_DISTANCE) drawPlayer(painter, game2, { showHead: true });
+      } else if (ragdoll2.isActive) {
+        drawPlayer(painter, game2, { showHead: false });
+      }
+    }
+    /** Água e vidro: do mais longe para o mais perto, para um aparecer através do outro. */
+    #drawClearBlocks(frame2, chunks) {
+      const { gl: gl2 } = this;
+      gl2.enable(gl2.BLEND);
+      gl2.blendFunc(gl2.SRC_ALPHA, gl2.ONE_MINUS_SRC_ALPHA);
+      this.#startTerrain(frame2);
+      for (let i = chunks.length - 1; i >= 0; i--) {
+        this.chunkRenderer.drawClear(this.terrainProgram, chunks[i]);
+      }
+      gl2.disable(gl2.BLEND);
+    }
+    /** Braço da primeira pessoa, sempre na frente do resto e sem receber sombra. */
+    #drawArm({ aspect }) {
+      const { gl: gl2, game: game2, painter } = this;
+      painter.startColors(game2.camera.armToScreen(aspect));
+      gl2.uniform1f(painter.colorProgram.uniforms.uShOn, 0);
+      gl2.depthRange(0, 0.02);
+      drawArm(painter, game2.camera, game2);
+      gl2.depthRange(0, 1);
     }
   };
 
@@ -5792,479 +7702,6 @@ h3 {
     }
   };
 
-  // src/core/mat4.js
-  function multiplyMatrices(a, b) {
-    const out = new Float32Array(16);
-    for (let c = 0; c < 4; c++) {
-      for (let r = 0; r < 4; r++) {
-        out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
-      }
-    }
-    return out;
-  }
-  function viewMatrix(position, right, up, forward) {
-    return new Float32Array([
-      right[0],
-      up[0],
-      -forward[0],
-      0,
-      right[1],
-      up[1],
-      -forward[1],
-      0,
-      right[2],
-      up[2],
-      -forward[2],
-      0,
-      -dot(right, position),
-      -dot(up, position),
-      dot(forward, position),
-      1
-    ]);
-  }
-  function perspectiveMatrix(fov2, aspect, near, far) {
-    const t = 1 / Math.tan(fov2 / 2);
-    return new Float32Array([
-      t / aspect,
-      0,
-      0,
-      0,
-      0,
-      t,
-      0,
-      0,
-      0,
-      0,
-      (far + near) / (near - far),
-      -1,
-      0,
-      0,
-      2 * far * near / (near - far),
-      0
-    ]);
-  }
-  function viewPlanes(m) {
-    const planes = [];
-    for (let i = 0; i < 3; i++) {
-      for (const side of [1, -1]) {
-        planes.push([
-          m[3] + side * m[i],
-          m[7] + side * m[4 + i],
-          m[11] + side * m[8 + i],
-          m[15] + side * m[12 + i]
-        ]);
-      }
-    }
-    return planes;
-  }
-
-  // src/render/block-tints.js
-  var LEAF_TINT = {
-    color: [0.72, 0.3, 0.03],
-    base: 0.35,
-    range: 0.35,
-    scaleX: 0.13,
-    scaleZ: 0.11,
-    shift: 2
-  };
-  var MOSS_TINT = {
-    color: [0.62, 1.05, 0.7],
-    base: 0.4,
-    range: 0.35,
-    scaleX: 0.21,
-    scaleZ: 0.17,
-    shift: 1
-  };
-  function tintedBlockColor(id, x, z) {
-    const color = ITEM_COLORS[id];
-    if (id === LEAF) {
-      const { base, range, scaleX, scaleZ, shift } = LEAF_TINT;
-      const amount = base + range * Math.sin(x * scaleX + shift) * Math.sin(z * scaleZ);
-      return mixColor(color, LEAF_TINT.color, amount);
-    }
-    if (id === MOSS) {
-      const { base, range, scaleX, scaleZ, shift } = MOSS_TINT;
-      const tinted = color.map((value, i) => value * MOSS_TINT.color[i]);
-      const amount = base + range * Math.sin(x * scaleX) * Math.sin(z * scaleZ + shift);
-      return mixColor(color, tinted, amount);
-    }
-    return color;
-  }
-
-  // src/render/settings.js
-  var SHADOW_MAP_SIZE = 1536;
-
-  // src/render/shaders/glsl.js
-  var toGlsl = (number) => {
-    const text = String(number);
-    return /[.e]/.test(text) ? text : `${text}.`;
-  };
-  var toGlslVec3 = (values) => `vec3(${values.map((value) => value.toFixed(4)).join(",")})`;
-
-  // src/render/shaders/common.js
-  var HEADER = `#version 300 es
-precision highp float;precision highp int;precision highp sampler3D;precision highp sampler2DShadow;
-`;
-  var LIGHTING = `
-  uniform vec3 uCam;    // posição da câmera
-  uniform vec3 uL;      // direção de onde vem a luz do sol ou da lua
-  uniform vec3 uLc;     // cor dessa luz
-  uniform vec3 uAmb;    // cor da luz que vem do céu inteiro
-  uniform vec3 uFogC;   // cor da neblina
-  uniform float uFog;   // distância em que a neblina esconde tudo
-  uniform float uT;     // tempo de jogo
-  uniform float uShOn;  // 1 com sombras ligadas
-  uniform float uPx;    // 1 com o visual pixelado
-  uniform sampler2DShadow uSh;  // mapa de sombras
-  uniform mat4 uSM;     // leva um ponto do mundo para o mapa de sombras
-
-  // sorteio que depende só da posição: o mesmo lugar dá sempre o mesmo número
-  float h13(vec3 p) {
-    p = fract(p*.1031);
-    p += dot(p, p.zyx+31.32);
-    return fract((p.x+p.y)*p.z);
-  }
-
-  // quanto de sol chega neste ponto: 0 na sombra, 1 no sol (média de quatro leituras vizinhas)
-  float shadow(vec3 w, vec3 n) {
-    if (uShOn<.5) return 1.;
-    vec3 c = (uSM*vec4(w+n*.09, 1.)).xyz*.5+.5;
-    vec2 e = abs(c.xy-.5);
-    float f = smoothstep(.42, .5, max(e.x, e.y));
-    if (f >= 1. || c.z>1.) return 1.;
-    float s = 0., o = .8/${toGlsl(SHADOW_MAP_SIZE)};
-    s += texture(uSh, vec3(c.xy+vec2(-o, -o), c.z));
-    s += texture(uSh, vec3(c.xy+vec2(o, -o), c.z));
-    s += texture(uSh, vec3(c.xy+vec2(-o, o), c.z));
-    s += texture(uSh, vec3(c.xy+vec2(o, o), c.z));
-    return mix(s*.25, 1., f);
-  }
-
-  // pinta a superfície como gelatina: luz macia, brilho nas bordas e luz atravessando por trás
-  // ao: cantos escuros; sky: luz do céu; blk: luz de blocos; emi: brilho próprio
-  vec3 jelly(vec3 col, vec3 N, vec3 P, float ao, float sky, float blk, float emi) {
-    vec3 Vw = uCam-P;
-    float dist = length(Vw);
-    Vw /= dist;
-    float nl = dot(N, uL), nv = max(dot(N, Vw), 0.);
-    float sun = shadow(P, N)*smoothstep(.45, 1., sky);
-    float wrap = clamp((nl+.4)/1.4, 0., 1.);
-    vec3 lit = uLc*wrap*sun+uAmb*(.72+.28*N.y)*sky*ao+vec3(1., .72, .4)*blk*1.25+vec3(.035, .03, .05)*ao;
-    float back = pow(clamp(dot(-Vw, uL)*.5+.5, 0., 1.), 4.);
-    vec3 c = col*lit+col*uLc*back*.55*mix(.35, 1., sun)*sky;
-    vec3 H = normalize(uL+Vw);
-    float nh = max(dot(N, H), 0.);
-    c += uLc*sun*(pow(nh, 110.)*1.1+pow(nh, 16.)*.09)*(uPx>.5 ? .3 : 1.);
-    float fr = pow(1.-nv, 3.);
-    c += (uAmb*.5+col*.3)*fr*sky*.7;
-    c += col*emi;
-    return mix(c, uFogC, smoothstep(uFog*.55, uFog, dist));
-  }
-
-  // ajusta a cor final para a tela, sem estourar os claros
-  vec3 outc(vec3 c) {
-    c = c/(1.+c*.22)*1.1;
-    return pow(max(c, 0.), vec3(1./2.2));
-  }
-`;
-  var wave = ({ speed, first, second }, [a, b]) => `sin(uT2*${toGlsl(speed)}+p.${a}*${toGlsl(first)}+p.${b}*${toGlsl(second)})`;
-  var JELLY_DISPLACEMENT = `
-  uniform sampler3D uField;     // quanto cada canto saiu do lugar
-  uniform ivec3 uBase;          // canto do mundo onde o campo começa
-  uniform float uT2, uWob;      // tempo de jogo e moleza escolhida no menu
-  const ivec3 NF = ivec3(${FIELD_SIZE.x}, ${FIELD_SIZE.y}, ${FIELD_SIZE.z});
-
-  // deslocamento de um canto: balanço de repouso mais o que o campo de gelatina guardou
-  vec3 disp(ivec3 n) {
-    vec3 p = vec3(n);
-    vec3 d = ${toGlsl(WOBBLE.strength)}*uWob*vec3(${wave(WOBBLE.x, "yz")}, ${wave(WOBBLE.y, "xz")}, ${wave(WOBBLE.z, "yx")});
-    ivec3 r = n-uBase;
-    if (all(greaterThanEqual(r, ivec3(0))) && all(lessThan(r, NF))) d += texelFetch(uField, (((n%NF)+NF)%NF).xzy, 0).xyz;
-    return d;
-  }
-`;
-  var DEPTH_ONLY_FRAGMENT = `${HEADER}void main(){}`;
-
-  // src/render/shaders/entity.js
-  var ENTITY_VERTEX = `${HEADER}
-  layout(location = 0) in vec3 a0;
-  layout(location = 1) in vec3 a1;
-  uniform mat4 uVP;
-  uniform vec3 uC[8];   // os 8 cantos da caixa mole
-  uniform vec3 uA, uB;  // começo e tamanho da peça dentro da caixa
-  out vec3 vW, vN, vP;
-  void main() {
-    vec3 p = uA+a0*uB;
-    vP = p;
-    vec3 u = p, w = 1.-p;
-    // estica a peça entre os 8 cantos
-    vec3 x00 = mix(uC[0], uC[1], u.x), x10 = mix(uC[2], uC[3], u.x), x01 = mix(uC[4], uC[5], u.x), x11 = mix(uC[6], uC[7], u.x);
-    vec3 y0 = mix(x00, x10, u.y), y1 = mix(x01, x11, u.y);
-    vW = mix(y0, y1, u.z);
-    // descobre para onde a superfície aponta depois de esticada
-    vec3 dz = y1-y0, dy = mix(x10-x00, x11-x01, u.z);
-    vec3 dx = mix(mix(uC[1]-uC[0], uC[3]-uC[2], u.y), mix(uC[5]-uC[4], uC[7]-uC[6], u.y), u.z);
-    vec3 n = a1/uB;
-    vN = n.x*cross(dy, dz)+n.y*cross(dz, dx)+n.z*cross(dx, dy);
-    gl_Position = uVP*vec4(vW, 1.);
-  }`;
-  var ENTITY_FRAGMENT = `${HEADER}${LIGHTING}
-  in vec3 vW, vN, vP;
-  uniform vec3 uCol;  // cor
-  uniform vec4 uMat;  // luz do céu, luz de blocos, brilho próprio, bolhas
-  out vec4 o;
-  void main() {
-    vec3 N = normalize(vN), Vw = normalize(uCam-vW);
-    if (dot(N, Vw)<0.) N = -N;
-    vec3 col = uCol;
-    if (uMat.w>0. && uPx>.5) {
-      col *= .84+.3*floor(h13(floor(vP*9.+.37)+3.)*4.)/3.;
-    } else if (uMat.w>0.) {
-      vec3 q = vP*3.2-Vw*.3, ci = floor(q), f = fract(q)-.5;
-      float r = .12+.2*h13(ci+4.), l = length(f);
-      col *= 1.+uMat.w*(h13(ci+9.)>.5 ? 1. : 0.)*.4*smoothstep(r, r*.5, l);
-      col *= .85+.4*pow(1.-max(dot(N, Vw), 0.), 2.);
-    }
-    o = vec4(outc(jelly(col, N, vW, 1., uMat.x, uMat.y, uMat.z)), 1.);
-  }`;
-
-  // src/render/shaders/line.js
-  var LINE_VERTEX = `${HEADER}
-  layout(location = 0) in vec3 a0;
-  uniform mat4 uVP;
-  void main() {
-    gl_Position = uVP*vec4(a0, 1.);
-  }`;
-  var LINE_FRAGMENT = `${HEADER}
-  out vec4 o;
-  uniform vec4 uCol;
-  void main() {
-    o = uCol;
-  }`;
-
-  // src/render/shaders/sky.js
-  var SKY_VERTEX = `${HEADER}
-  out vec2 p;
-  void main() {
-    p = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.);
-    gl_Position = vec4(p, 1., 1.);
-  }`;
-  var SKY_FRAGMENT = `${HEADER}
-  in vec2 p;
-  out vec4 o;
-  uniform vec3 uR, uU, uF;    // direita, cima e frente da câmera
-  uniform vec3 uTop, uHor;    // cor do alto do céu e do horizonte
-  uniform vec3 uSun;          // direção do sol
-  uniform float uT, uNight;   // tempo de jogo e quanto é noite (0 a 1)
-  uniform vec2 uCamXZ;        // posição da câmera, para as nuvens passarem
-
-  // sorteio que depende só da posição
-  float h(vec2 p) {
-    vec3 q = fract(vec3(p.xyx)*.1031);
-    q += dot(q, q.yzx+33.33);
-    return fract((q.x+q.y)*q.z);
-  }
-
-  // sorteio suavizado, que forma manchas em vez de pontos
-  float n(vec2 x) {
-    vec2 i = floor(x), f = fract(x);
-    f = f*f*(3.-2.*f);
-    return mix(mix(h(i), h(i+vec2(1, 0)), f.x), mix(h(i+vec2(0, 1)), h(i+vec2(1, 1)), f.x), f.y);
-  }
-
-  void main() {
-    vec3 d = normalize(uF+p.x*uR+p.y*uU);
-    float y = d.y;
-    vec3 c = mix(uHor, uTop, pow(clamp(y, 0., 1.), .55));
-    // sol com a borda tremendo
-    float s = dot(d, uSun);
-    float w = .0016*sin(uT*3.+atan(d.y-uSun.y, d.x-uSun.x+d.z-uSun.z)*3.);
-    c += vec3(1., .6, .25)*pow(max(s, 0.), 12.)*.28*(1.-uNight);
-    c = mix(c, vec3(2.2, 1.7, .8), smoothstep(.9945, .9957, s+w));
-    // lua, do lado oposto do sol
-    float m = dot(d, -uSun);
-    c = mix(c, vec3(.75, 1.1, 1.05), smoothstep(.9965, .9972, m+w));
-    // estrelas
-    if (uNight>.01 && y>0.) {
-      vec2 q = d.xz/(y+.35)*70.;
-      vec2 i = floor(q);
-      float k = h(i);
-      if (k>.965) c += uNight*smoothstep(.35, .0, length(fract(q)-.5))*(.5+.5*sin(uT*2.+k*900.))*vec3(1., .95, .8);
-    }
-    // nuvens
-    if (y>.03) {
-      vec2 q = (d.xz/y*3.+uCamXZ*.012)*.55+uT*.015;
-      float f = n(q)*.62+n(q*2.1+4.)*.28+n(q*4.3)*.1;
-      float a = smoothstep(.55, .62, f);
-      vec3 cc = mix(uHor*1.05+.12*(1.-uNight), uTop, .12+.35*smoothstep(.6, .85, f));
-      c = mix(c, cc, a*smoothstep(.03, .22, y)*.85);
-    }
-    c = c/(1.+c*.22)*1.1;
-    o = vec4(pow(c, vec3(1./2.2)), 1.);
-  }`;
-
-  // src/render/shaders/terrain.js
-  var BLOCK_IDS = Object.entries(BLOCK_ID).map(([name, id]) => `const uint ${name}=${id}u;`).join("");
-  var TERRAIN_VERTEX = `${HEADER}${JELLY_DISPLACEMENT}
-  layout(location = 0) in uvec4 a0;  // x, y, z e face (3 bits) com o canto (o resto)
-  layout(location = 1) in uvec4 a1;  // bloco, canto escuro, luz do céu, luz de blocos
-  layout(location = 2) in uvec4 a2;  // bordas livres e se é a superfície da água
-  uniform mat4 uVP;
-  uniform ivec3 uOrg;
-  out vec3 vW, vR;
-  out vec2 vUv;
-  out vec3 vLt;
-  flat out uint vF, vB, vE;
-  void main() {
-    ivec3 n = uOrg+ivec3(a0.xyz);
-    vec3 p = vec3(n);
-    vR = p;
-    vF = a0.w&7u;
-    uint c = a0.w>>3;
-    vUv = vec2((c == 1u || c == 2u) ? 1. : 0., c >= 2u ? 1. : 0.);
-    p += disp(n);
-    // a superfície da água fica um pouco mais baixa e faz ondas
-    if (a2.y>0u) p.y += -.13+.045*sin(uT2*1.9+vR.x*1.1)+.045*sin(uT2*1.5+vR.z*1.3);
-    vB = a1.x;
-    vE = a2.x;
-    vLt = vec3(float(a1.y)/3., float(a1.z)/224., float(a1.w)/224.);
-    vW = p;
-    gl_Position = uVP*vec4(p, 1.);
-  }`;
-  var TERRAIN_FRAGMENT = `${HEADER}${LIGHTING}
-  in vec3 vW, vR;
-  in vec2 vUv;
-  in vec3 vLt;
-  flat in uint vF, vB, vE;
-  out vec4 o;
-  ${BLOCK_IDS}
-  const vec3 C[${ITEM_COLORS.length}] = vec3[](${ITEM_COLORS.map(toGlslVec3).join(", ")});  // cor de cada bloco
-
-  void main() {
-    // de que lado do bloco estamos: ax é o eixo da face e sg o sentido
-    int ax = int(vF>>1u);
-    float sg = (vF&1u) == 0u ? 1. : -1.;
-    vec3 Tn = vec3(0), Bn = vec3(0);
-    Tn[(ax+1)%3] = 1.;
-    Bn[(ax+2)%3] = 1.;
-    vec3 N = normalize(cross(dFdx(vW), dFdy(vW)));
-    vec3 Vw = normalize(uCam-vW);
-    if (dot(N, Vw)<0.) N = -N;
-    // de longe os detalhes somem aos poucos, para a imagem não cintilar
-    float dist = length(uCam-vW), near = 1.-smoothstep(28., 60., dist);
-    bool px = uPx>.5;
-    const float G = 12.;
-    // no visual pixelado, tudo é arredondado para uma grade de 12 pontos por bloco
-    vec3 R = vR;
-    R[ax] -= sg*.46;
-    vec3 tx = floor(R*G);
-    vec2 U = vUv;
-    if (px) {
-      R = (tx+.5)/G;
-      U = (floor(clamp(vUv, 0., .9999)*G)+.5)/G;
-    }
-    vec2 p = vUv*2.-1., pp = U*2.-1.;
-    // arredonda só as bordas que não têm bloco vizinho
-    vec2 e = vec2(p.x<0. ? float(vE&1u) : float((vE>>1u)&1u), p.y<0. ? float((vE>>2u)&1u) : float((vE>>3u)&1u));
-    vec2 bv = smoothstep(.62, 1., abs(p))*sign(p)*mix(vec2(.2), vec2(1.), e)*near*(px ? .4 : 1.);
-    bool wat = vB == WATER;
-    if (wat) bv *= 0.;
-    N = normalize(N+Tn*bv.x+Bn*bv.y);
-    vec3 cell = floor(vR-vec3(ax == 0, ax == 1, ax == 2)*sg*.5);
-    vec3 col = C[vB];
-    float emi = 0., al = 1.;
-    // up sobe pela face; along anda de lado
-    float up = ax == 0 ? U.x : U.y;
-    float along = ax == 0 ? R.z : R.x;
-    // musgo e geada: cobertura em cima, argila escorrendo dos lados
-    if (vB == MOSS || vB == FROST) {
-      vec3 g = C[CLAY];
-      if (ax == 1) {
-        if (sg<0.) col = g;
-      } else {
-        float d = .62+.1*sin(along*6.283)+.09*sin(along*12.566+cell.x*2.+cell.z);
-        col = mix(g, col, (px ? step(d, up) : smoothstep(d-.03, d+.03, up)));
-      }
-      float nn = sin(R.x*${toGlsl(MOSS_TINT.scaleX)})*sin(R.z*${toGlsl(MOSS_TINT.scaleZ)}+${toGlsl(MOSS_TINT.shift)});
-      if (vB == MOSS && (ax == 1 || up>.5)) col = mix(col, col*${toGlslVec3(MOSS_TINT.color)}, ${toGlsl(MOSS_TINT.base)}+${toGlsl(MOSS_TINT.range)}*nn);
-    }
-    if (vB == LEAF) col = mix(col, ${toGlslVec3(LEAF_TINT.color)}, ${toGlsl(LEAF_TINT.base)}+${toGlsl(LEAF_TINT.range)}*sin(R.x*${toGlsl(LEAF_TINT.scaleX)}+${toGlsl(LEAF_TINT.shift)})*sin(R.z*${toGlsl(LEAF_TINT.scaleZ)}));
-    // tronco: anéis em cima e veios dos lados
-    if (vB == LOG) {
-      float s = ax == 1 ? length(pp)*4. : along*4.+sin(R.y*2.)*.3;
-      col *= .82+.3*smoothstep(.2, .8, .5+.5*sin(s*3.1416));
-    }
-    // barril: faixa clara em volta e círculo na tampa
-    if (vB == BARREL) {
-      if (ax != 1) col = mix(col, vec3(.95), smoothstep(.02, .0, abs(up-.5-.05*sin(along*12.566))-.1));
-      else col = mix(col, vec3(.9), smoothstep(.32, .28, length(pp)));
-    }
-    // mola: um anel claro
-    if (vB == SPRING) {
-      float s = length(pp);
-      col = mix(col, vec3(.75, .7, .3), smoothstep(.08, .0, abs(s-.6)-.06)*.8);
-    }
-    // lanterna: brilho que pulsa
-    if (vB == LANTERN) {
-      emi = 1.1+.35*sin(uT*3.+cell.x+cell.z*2.);
-    }
-    // minérios: três manchas coloridas no basalto
-    if (vB >= CRYSTAL && vB <= AMBER) {
-      float d = min(min(length(pp-vec2(-.38, .34))-.3, length(pp-vec2(.42, .1))-.24), length(pp-vec2(-.1, -.48))-.27)+.04*sin(pp.x*9.+pp.y*7.);
-      float k = smoothstep(.05, -.03, d);
-      emi = k*(vB == CRYSTAL ? .5 : vB == AMBER ? .3 : 0.);
-      col = mix(C[BASALT], col*(1.+.6*smoothstep(-.1, -.25, d)), k);
-    }
-    // tábuas e bancada
-    if (vB == PLANK) {
-      float s = fract(up*3.);
-      col *= mix(.68, 1., px ? step(.2, s) : smoothstep(.0, .1, s)*smoothstep(1., .9, s));
-      col *= .94+.12*sin(along*5.+floor(up*3.)*2.);
-    }
-    if (vB == WORKBENCH) {
-      float b = max(abs(pp.x), abs(pp.y));
-      if (ax == 1) col = mix(b>.8 ? C[BITUMEN]*2. : C[PLANK], C[BASALT], step(abs(abs(pp.x)-abs(pp.y)), .12)*step(b, .7));
-      else col = up>.74 ? C[PLANK] : mix(col, C[BITUMEN]*2., step(.72, abs(pp.x)));
-    }
-    // tijolos com as fileiras desencontradas
-    if (vB == BRICK) {
-      float w = floor(up*3.), s = fract(up*3.), q = fract(along*1.5+w*.5);
-      col *= mix(.58, 1., px ? step(.2, s)*step(.1, q) : smoothstep(0., .1, s)*smoothstep(1., .9, s)*smoothstep(0., .06, q)*smoothstep(1., .94, q));
-    }
-    // manchinhas do visual pixelado
-    float m = max(abs(p.x), abs(p.y));
-    if (px) {
-      float a = h13(tx+17.), b = h13(floor(tx/vec3(3., 2., 3.))+5.);
-      float t = floor((a*.65+b*.35)*5.)/4.;
-      col *= mix(1., .8+.36*t, near*(vB == LANTERN ? .3 : wat ? .45 : 1.));
-      if (vB == MOSS && ax == 1 && sg>0. && a>.975) col = mix(col, h13(tx+2.)>.5 ? vec3(.85, .55, .12) : vec3(.45, .05, .03), near);  // folhinhas caídas
-      if (vB == CLAY && a>.95) col *= mix(1., 1.7, near);
-      if (vB == LEAF && a<.16) col *= mix(1., .6, near);
-      if (vB == BASALT && b>.72) col *= mix(1., .82, near);
-    }
-    // visual liso: bordas claras e bolhas dentro da gelatina
-    if (!wat && !px) {
-      col *= mix(.88, 1.22, m*m*m*near);
-      vec3 q = (vR-Vw*.42)*2.3, ci = floor(q), f = fract(q)-.5;
-      float r = .08+.22*h13(ci+7.);
-      f += (vec3(h13(ci), h13(ci+3.1), h13(ci+5.7))-.5)*.4;
-      float l = length(f);
-      float bub = h13(ci+11.)>.55 ? 1. : 0.;
-      col *= 1.+bub*near*(.42*smoothstep(r, r*.55, l)-.12*smoothstep(r*.6, r*.2, l));
-    }
-    // vidro e água deixam ver através; mais opacos quando vistos de lado
-    float fr = pow(1.-max(dot(N, Vw), 0.), 3.);
-    if (vB == GLASS) {
-      al = .3+.6*fr+.35*smoothstep(.8, 1., m);
-    }
-    if (wat) {
-      N = normalize(N+.12*vec3(sin(vR.x*2.3+uT*1.6)+sin(vR.z*3.1-uT), 0., cos(vR.z*2.1+uT*1.3)+sin(vR.x*2.9+uT*.7)));
-      al = .7+.28*fr;
-    }
-    float ao = mix(.42, 1., vLt.x);
-    o = vec4(outc(jelly(col, N, vW, ao, vLt.y, vLt.z, emi)), al);
-  }`;
-
   // src/ui/icons.js
   var SIZE2 = 12;
   var WOOD = ITEMS[ROD].color;
@@ -6274,7 +7711,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     let state = seed;
     return () => (state = state * 16807 % 2147483647) / 2147483647;
   }
-  function drawStick(rect, length) {
+  function drawStick2(rect, length) {
     for (let i = 0; i < length; i++) {
       rect(1 + i, 10 - i, 1, 1, WOOD);
       rect(2 + i, 10 - i, 1, 1, DARK_WOOD);
@@ -6302,9 +7739,9 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       [5, 9, 1, 2]
     ]
   };
-  function drawTool(rect, id) {
+  function drawTool2(rect, id) {
     const type = toolType(id);
-    drawStick(rect, type === SWORD ? 4 : 9);
+    drawStick2(rect, type === SWORD ? 4 : 9);
     for (const [x, y, w, h] of TOOL_HEADS[type]) {
       rect(x, y, w, h, colorOf(id));
       rect(x, y + h - 1, w, 1, "#0004");
@@ -6372,8 +7809,8 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   }
   function drawItem(rect, id) {
     const nextDot = createDots(id * 977);
-    if (isTool(id)) return drawTool(rect, id);
-    if (id === ROD) return drawStick(rect, 9);
+    if (isTool(id)) return drawTool2(rect, id);
+    if (id === ROD) return drawStick2(rect, 9);
     if (id === FRUIT) return drawFruit(rect);
     if (isGrassy(id)) return drawGrassyBlock(rect, nextDot, id);
     if (isOre(id)) return drawOre(rect, nextDot, id);
@@ -6406,17 +7843,11 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   var options = new Options();
   var game = createGame({ seed: save ? save.seed : Math.random() * 1e9 | 0, options });
   var { events, clock, world, field, inventory, craftingGrid, dayCycle, goals, input } = game;
-  var { player, limbs, ragdoll, survival, entities, fallingBlocks, armSway } = game;
-  game.camera = { thirdPerson: false, thirdPersonWhenLimp: true };
+  var { player, limbs, ragdoll, survival, entities, fallingBlocks } = game;
+  game.camera = new Camera(game);
   exposeGame(game, () => ({ fps, chunks: world.chunks.size }));
   var P = window.JellyCraft.P;
-  var RX = limbs.positions;
-  var RV = limbs.velocities;
   var bodies = entities.bodies;
-  var globs = game.sapBalls.balls;
-  var sw = armSway.offset;
-  var shake = 0;
-  var mesher = new ChunkMesher(world);
   var respawn = () => placeAtSpawn(player, limbs, world);
   bindSounds(events, sfx, { player, clock });
   events.on("progress:changed", () => saveDirty = true);
@@ -6427,9 +7858,6 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   events.on("message", toast);
   events.on("health:changed", stats);
   events.on("workbench:opened", () => openBag(3));
-  events.on("screen:shaken", ({ strength, keepStronger }) => {
-    shake = keepStronger ? Math.max(shake, strength) : strength;
-  });
   events.on("player:hurt", () => {
     $("ow").style.opacity = 0.55;
     setTimeout(() => $("ow").style.opacity = 0, 120);
@@ -6454,875 +7882,10 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     $("play").disabled = true;
     throw new Error("sem webgl2");
   }
-  function prog(vs, fs) {
-    const p = gl.createProgram();
-    for (const [t, s] of [
-      [gl.VERTEX_SHADER, vs],
-      [gl.FRAGMENT_SHADER, fs]
-    ]) {
-      const h = gl.createShader(t);
-      gl.shaderSource(h, s);
-      gl.compileShader(h);
-      if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(h));
-      gl.attachShader(p, h);
-    }
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-    const u = {};
-    for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) {
-      const nm = gl.getActiveUniform(p, i).name;
-      u[nm.replace("[0]", "")] = gl.getUniformLocation(p, nm);
-    }
-    return { p, u };
-  }
-  var pT = prog(TERRAIN_VERTEX, TERRAIN_FRAGMENT);
-  var pTS = prog(TERRAIN_VERTEX, DEPTH_ONLY_FRAGMENT);
-  var pE = prog(ENTITY_VERTEX, ENTITY_FRAGMENT);
-  var pES = prog(ENTITY_VERTEX, DEPTH_ONLY_FRAGMENT);
-  var pK = prog(SKY_VERTEX, SKY_FRAGMENT);
-  var pL = prog(LINE_VERTEX, LINE_FRAGMENT);
-  var fTex = gl.createTexture();
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_3D, fTex);
-  gl.texImage3D(
-    gl.TEXTURE_3D,
-    0,
-    gl.RGBA16F,
-    FIELD_SIZE.x,
-    FIELD_SIZE.z,
-    FIELD_SIZE.y,
-    0,
-    gl.RGBA,
-    gl.FLOAT,
-    null
-  );
-  for (const [k, v] of [
-    [gl.TEXTURE_MIN_FILTER, gl.NEAREST],
-    [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
-    [gl.TEXTURE_WRAP_S, gl.REPEAT],
-    [gl.TEXTURE_WRAP_T, gl.REPEAT],
-    [gl.TEXTURE_WRAP_R, gl.REPEAT]
-  ])
-    gl.texParameteri(gl.TEXTURE_3D, k, v);
-  var sTex = gl.createTexture();
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, sTex);
-  gl.texImage2D(
-    gl.TEXTURE_2D,
-    0,
-    gl.DEPTH_COMPONENT24,
-    SHADOW_MAP_SIZE,
-    SHADOW_MAP_SIZE,
-    0,
-    gl.DEPTH_COMPONENT,
-    gl.UNSIGNED_INT,
-    null
-  );
-  for (const [k, v] of [
-    [gl.TEXTURE_MIN_FILTER, gl.LINEAR],
-    [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
-    [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE],
-    [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
-    [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE],
-    [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL]
-  ])
-    gl.texParameteri(gl.TEXTURE_2D, k, v);
-  var sFb = gl.createFramebuffer();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, sFb);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, sTex, 0);
-  gl.drawBuffers([gl.NONE]);
-  gl.readBuffer(gl.NONE);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  var qIdx = gl.createBuffer();
-  {
-    const a = new Uint32Array(MAX_OPAQUE_FACES * 6);
-    for (let i = 0; i < MAX_OPAQUE_FACES; i++)
-      a.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3], i * 6);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qIdx);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, a, gl.STATIC_DRAW);
-  }
-  function roundMesh(r, n) {
-    const v = [], id = [];
-    for (let f = 0; f < 6; f++) {
-      const d = f >> 1, s = f & 1 ? -1 : 1, u = (d + 1) % 3, w = (d + 2) % 3, b = v.length / 6;
-      for (let j = 0; j <= n; j++)
-        for (let i = 0; i <= n; i++) {
-          const p = [0, 0, 0];
-          p[d] = s;
-          p[u] = i / n * 2 - 1;
-          p[w] = j / n * 2 - 1;
-          const t = (k) => {
-            const a = Math.abs(p[k]);
-            return a;
-          };
-          const c = p.map((x) => clamp(x, -(1 - r), 1 - r));
-          let m = p.map((x, k) => x - c[k]);
-          let l = Math.hypot(...m);
-          if (l < 1e-6) {
-            m = [0, 0, 0];
-            m[d] = s;
-            l = 1;
-          }
-          m = m.map((x) => x / l);
-          v.push(...c.map((x, k) => (x + m[k] * r) * 0.5 + 0.5), ...m);
-        }
-      for (let j = 0; j < n; j++)
-        for (let i = 0; i < n; i++) {
-          const a = b + j * (n + 1) + i;
-          id.push(a, a + 1, a + n + 2, a, a + n + 2, a + n + 1);
-        }
-    }
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(id), gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
-    return { vao, n: id.length };
-  }
-  var mBox = roundMesh(0.32, 8);
-  var mBall = roundMesh(0.98, 8);
-  var mPill = roundMesh(0.62, 8);
-  var lineVao = gl.createVertexArray();
-  var lineBuf = gl.createBuffer();
-  gl.bindVertexArray(lineVao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, 24 * 12, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-  gl.bindVertexArray(null);
-  function upload(old, buf, n) {
-    if (old) {
-      gl.deleteBuffer(old.b);
-      gl.deleteVertexArray(old.v);
-    }
-    if (!n) return null;
-    const v = gl.createVertexArray(), b = gl.createBuffer();
-    gl.bindVertexArray(v);
-    gl.bindBuffer(gl.ARRAY_BUFFER, b);
-    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, n * 48), gl.STATIC_DRAW);
-    for (let i = 0; i < 3; i++) {
-      gl.enableVertexAttribArray(i);
-      gl.vertexAttribIPointer(i, 4, gl.UNSIGNED_BYTE, 12, i * 4);
-    }
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qIdx);
-    gl.bindVertexArray(null);
-    return { v, b, n };
-  }
-  function meshChunk(c) {
-    const { opaque, clear } = mesher.build(c);
-    c.opaqueMesh = upload(c.opaqueMesh, opaque.filled, opaque.count);
-    c.clearMesh = upload(c.clearMesh, clear.filled, clear.count);
-    c.needsMesh = c.meshNow = false;
-  }
-  var ring = [];
-  var ringRd = 0;
-  function updateChunks(px, pz, budget) {
-    if (ringRd !== options.viewDistance) {
-      ringRd = options.viewDistance;
-      ring = [];
-      const r = options.viewDistance;
-      for (let z = -r; z <= r; z++)
-        for (let x = -r; x <= r; x++) if (x * x + z * z <= (r + 0.5) * (r + 0.5)) ring.push([x, z]);
-      ring.sort((a, b) => a[0] ** 2 + a[1] ** 2 - b[0] ** 2 - b[1] ** 2);
-    }
-    const cx = Math.floor(px) >> 4, cz = Math.floor(pz) >> 4, t0 = performance.now();
-    let left = 0;
-    for (const c of world.chunks.values()) if (c.meshNow && c.light) meshChunk(c);
-    for (const [x, z] of ring) {
-      const c = world.findChunk(cx + x, cz + z);
-      if (c && !c.needsMesh) continue;
-      if (performance.now() - t0 < budget) meshChunk(world.chunkAt(cx + x, cz + z));
-      else left++;
-    }
-    for (const c of world.chunks.values())
-      if (Math.max(Math.abs(c.cx - cx), Math.abs(c.cz - cz)) > options.viewDistance + 3) {
-        upload(c.opaqueMesh, null, 0);
-        upload(c.clearMesh, null, 0);
-        world.unloadChunk(c);
-      }
-    return left;
-  }
-  var SPIKE = hexToLinear("#d9cdb0");
-  var rp = (i) => [RX[i * 3], RX[i * 3 + 1], RX[i * 3 + 2]];
-  function visible(pl, x, z) {
-    for (const p of pl) {
-      const X = p[0] > 0 ? x + 17 : x - 1, Y = p[1] > 0 ? WORLD_HEIGHT : 0, Z = p[2] > 0 ? z + 17 : z - 1;
-      if (p[0] * X + p[1] * Y + p[2] * Z + p[3] < 0) return false;
-    }
-    return true;
-  }
-  var cam = { p: [0, 0, 0], r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, -1] };
-  var camL = 9;
-  var fov = 75 * Math.PI / 180;
-  var VP;
-  var curE = null;
-  var fpv = true;
-  function calcCam(dt) {
-    const d = player.lookDirection, { right } = player.sides;
-    let r = right, f = d, u = cross(r, f), p;
-    fpv = P.rag ? !P.ragCam3 : !P.cam3;
-    if (fpv && P.rag) {
-      const up = normalize(subtract(rp(0), rp(1))), rt = normalize(subtract(rp(12), rp(11)));
-      let ff = normalize(cross(up, rt));
-      const rr = normalize(cross(ff, up)), cp = Math.cos(P.pitch), sp = Math.sin(P.pitch);
-      f = normalize([ff[0] * cp + up[0] * sp, ff[1] * cp + up[1] * sp, ff[2] * cp + up[2] * sp]);
-      const k = 1 - Math.exp(-9 * dt);
-      f = normalize(cam.f.map((v, i) => lerp(v, f[i], k)));
-      let r2 = normalize(cam.r.map((v, i) => lerp(v, rr[i], k)));
-      u = normalize(cross(r2, f));
-      r = cross(f, u);
-      p = [RX[0] + up[0] * 0.05, RX[1] + up[1] * 0.05, RX[2] + up[2] * 0.05];
-    } else if (fpv) {
-      const hs = clamp(Math.hypot(P.vx, P.vz) / 5, 0, 1.4), bob = P.ground ? Math.abs(Math.sin(P.phase)) * 0.055 * hs : 0;
-      p = [P.x + P.sink[0], P.y + EYE_HEIGHT - P.low * 0.22 + P.sink[1] + bob, P.z + P.sink[2]];
-      const ro = Math.sin(P.phase) * 8e-3 * hs;
-      u = normalize(u.map((v, i) => v + r[i] * ro));
-      r = cross(f, u);
-    } else {
-      const o = P.rag ? [RX[3], RX[4] + 0.5, RX[5]] : [P.x + P.sink[0], P.y + 1.5 + P.sink[1], P.z + P.sink[2]], bk = [-d[0], -d[1], -d[2]], h = castRay(world, o, bk, 4.6), l = h ? Math.max(0.3, h.distance - 0.25) : 4.4;
-      camL = l;
-      p = [o[0] + bk[0] * l, o[1] + bk[1] * l, o[2] + bk[2] * l];
-    }
-    if (shake > 0) {
-      shake = Math.max(0, shake - dt * 1.6);
-      const s = shake * shake * 0.25;
-      p = p.map((v) => v + random(-s, s));
-    }
-    cam = { p, r, u, f };
-  }
-  var CO = new Float32Array(24);
-  function boneBox(a, b, wa, wb, dep, rt, ext, out = CO) {
-    const y = subtract(b, a), l = Math.hypot(...y) || 1e-4, yn = [y[0] / l, y[1] / l, y[2] / l];
-    let x = subtract(
-      rt,
-      yn.map((v) => v * dot(rt, yn))
-    );
-    x = normalize(Math.hypot(...x) < 0.05 ? cross(yn, [0, 1, 0.3]) : x);
-    const z = cross(x, yn);
-    for (let i = 0; i < 8; i++) {
-      const t = i >> 1 & 1, w = (t ? wb : wa) * ((i & 1) - 0.5), d = dep * ((i >> 2) - 0.5);
-      for (let k = 0; k < 3; k++)
-        out[i * 3 + k] = (t ? b[k] + yn[k] * ext : a[k] - yn[k] * ext) + x[k] * w + z[k] * d;
-    }
-    return out;
-  }
-  var AA = [0, 0, 0];
-  var BB = [1, 1, 1];
-  function draw(m, co, col, mat, a = AA, b = BB) {
-    gl.uniform3fv(curE.u.uC, co);
-    gl.uniform3fv(curE.u.uA, a);
-    gl.uniform3fv(curE.u.uB, b);
-    if (curE === pE) {
-      gl.uniform3fv(curE.u.uCol, col);
-      gl.uniform4fv(curE.u.uMat, mat);
-    }
-    gl.bindVertexArray(m.vao);
-    gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_SHORT, 0);
-  }
-  var LAR = hexToLinear("#8a4632");
-  var LAR2 = hexToLinear("#58a89c");
-  var FOLHA = hexToLinear("#c4762f");
-  var CALC = hexToLinear("#3d4759");
-  var WHITE = [0.95, 0.95, 0.95];
-  var DARK = [0.02, 0.01, 0.03];
-  var BLUSH = hexToLinear("#ff5a6e");
-  var CALD = hexToLinear("#a8541f");
-  function face(co, l, blink, y, s, zf) {
-    const m = [l[0], l[1], 0, 0], h = blink ? 0.03 : s * 1.25;
-    for (const x of [0.5 - 0.22, 0.5 + 0.22]) {
-      draw(mBall, co, WHITE, m, [x - s * 0.5, y - h * 0.5, zf], [s, h, 0.12]);
-      if (!blink)
-        draw(mBall, co, DARK, m, [x - s * 0.27, y - h * 0.3, zf + 0.07], [s * 0.54, h * 0.6, 0.08]);
-    }
-  }
-  function drawPlayer(head) {
-    const l = world.lightAt(P.x, P.y + 1, P.z), m = [l[0], l[1], 0, 0.8], rt = normalize(subtract(rp(11), rp(12)));
-    const limb = (a, b, w0, w1, c) => {
-      const A = rp(a), C = rp(b), q = clamp(Math.sqrt(restDistance(a, b) / (Math.hypot(...subtract(A, C)) + 0.01)), 0.6, 1.35);
-      draw(mPill, boneBox(A, C, w0 * q, w1 * q, (w0 + w1) * 0.5 * q, rt, 0.08), c, m);
-    };
-    limb(13, 7, 0.21, 0.18, CALC);
-    limb(7, 8, 0.18, 0.17, LAR);
-    limb(14, 9, 0.21, 0.18, CALC);
-    limb(9, 10, 0.18, 0.17, LAR);
-    limb(11, 3, 0.17, 0.15, LAR);
-    limb(3, 4, 0.15, 0.17, LAR2);
-    limb(12, 5, 0.17, 0.15, LAR);
-    limb(5, 6, 0.15, 0.17, LAR2);
-    draw(mPill, boneBox(rp(2), rp(1), 0.4, 0.5, 0.3, rt, 0.12), LAR, m);
-    draw(
-      mPill,
-      boneBox(rp(2), rp(1), 0.43, 0.44, 0.33, rt, 0.1),
-      CALC,
-      m,
-      [0, -0.02, 0],
-      [1, 0.36, 1]
-    );
-    if (head) {
-      const H = rp(0), C = rp(1), up = normalize(subtract(H, C)), lag = [0, 1, 2].map((k) => clamp((RV[k] - RV[3 + k]) * -0.025, -0.12, 0.12));
-      const co = boneBox(
-        [H[0] - up[0] * 0.2, H[1] - up[1] * 0.2, H[2] - up[2] * 0.2],
-        [H[0] + up[0] * 0.24, H[1] + up[1] * 0.24, H[2] + up[2] * 0.24],
-        0.46,
-        0.42,
-        0.42,
-        rt,
-        0
-      );
-      for (let i = 0; i < 8; i++)
-        if (i >> 1 & 1) for (let k = 0; k < 3; k++) co[i * 3 + k] += lag[k];
-      draw(mPill, co, LAR2, m);
-      face(co, l, P.rag || clock.time % 3.7 < 0.1, 0.55, 0.2, 0.9);
-      if (P.rag) draw(mBall, co, DARK, m, [0.4, 0.2, 0.93], [0.2, 0.2, 0.08]);
-      else draw(mPill, co, DARK, m, [0.4, 0.27, 0.95], [0.2, 0.06, 0.05]);
-      draw(mBall, co, BLUSH, m, [0.08, 0.3, 0.9], [0.16, 0.12, 0.08]);
-      draw(mBall, co, BLUSH, m, [0.76, 0.3, 0.9], [0.16, 0.12, 0.08]);
-      draw(mPill, co, CALD, m, [0.46, 0.95, 0.46], [0.08, 0.25, 0.08]);
-      draw(mBall, co, FOLHA, m, [0.48, 1.1, 0.36], [0.5, 0.12, 0.28]);
-    }
-  }
-  var TC = new Float32Array(24);
-  var RING = hexToLinear("#a9793f");
-  var TEAL = hexToLinear("#4fb3a5");
-  var GLOW = [1.6, 0.75, 0.15];
-  var MOSS_COLOR = hexToLinear("#c4762f");
-  function drawFoe(b, l) {
-    const m = [l[0], l[1], 0.1, 1], ft = b.ft;
-    if (ft === "spit") {
-      const w = b.think < 0.45 && b.ground > 0 ? 0.07 * Math.sin(clock.time * 30) : 0;
-      draw(mPill, TC, b.col, m, [-w, 0, -w], [1 + 2 * w, 1, 1 + 2 * w]);
-      draw(mPill, TC, RING, m, [0.06, 0.86, 0.06], [0.88, 0.18, 0.88]);
-      draw(mBall, TC, DARK, m, [0.17, 0.9, 0.17], [0.66, 0.17, 0.66]);
-      draw(mBall, TC, SAP_COLOR, [l[0], l[1], 0.35, 0], [0.27, 0.93, 0.27], [0.46, 0.13, 0.46]);
-      for (const [x, z] of [
-        [-0.14, 0.36],
-        [0.86, 0.36],
-        [0.36, -0.14],
-        [0.36, 0.86]
-      ])
-        draw(mBall, TC, ITEM_COLORS[LEAF], m, [x, 0.02, z], [0.28, 0.13, 0.28]);
-      face(TC, l, b.blink < 0, 0.5, 0.16, 0.9);
-      draw(mPill, TC, DARK, m, [0.42, 0.3, 0.95], [0.16, 0.05, 0.05]);
-      return;
-    }
-    if (ft === "roll") {
-      draw(mBall, TC, b.col, m);
-      for (const x of [0.1, 0.42, 0.74]) draw(mBall, TC, RING, m, [x, 0, 0], [0.16, 1.03, 1.03]);
-      if (b.st === "charge") return;
-      const hot = b.st === "wind";
-      draw(mBall, TC, b.col, m, [0.22, 0.2, 0.72], [0.56, 0.5, 0.36]);
-      for (const x of [0.32, 0.56]) {
-        draw(
-          mBall,
-          TC,
-          hot ? GLOW : WHITE,
-          [l[0], l[1], hot ? 1 : 0, 0],
-          [x, 0.44, 1],
-          [0.13, b.st === "dizzy" ? 0.05 : 0.16, 0.08]
-        );
-        if (!hot) draw(mBall, TC, DARK, m, [x + 0.03, 0.47, 1.05], [0.07, 0.08, 0.05]);
-      }
-      if (b.st === "dizzy")
-        for (let i = 0; i < 3; i++) {
-          const a = clock.time * 5 + i * 2.1;
-          draw(
-            mBall,
-            TC,
-            GLOW,
-            [l[0], l[1], 1, 0],
-            [0.44 + Math.cos(a) * 0.45, 1.15, 0.44 + Math.sin(a) * 0.45],
-            [0.12, 0.12, 0.12]
-          );
-        }
-      return;
-    }
-    if (ft === "moth") {
-      const c = [0, 1, 2].map((k) => b.c[k]), h = b.head, rt = [Math.cos(h), 0, -Math.sin(h)], fw = [Math.sin(h), 0, Math.cos(h)], fl = Math.sin(b.age * 24) * 0.42 + 0.12, e = [l[0], l[1], 0.55, 1];
-      draw(mPill, TC, b.col, e, [0.22, 0.1, 0.05], [0.56, 0.7, 0.95]);
-      draw(mBall, TC, GLOW, [1, 1, 1, 0], [0.28, 0.05, -0.35], [0.44, 0.44, 0.6]);
-      for (const x of [0.24, 0.52]) {
-        draw(mBall, TC, DARK, m, [x, 0.5, 0.86], [0.24, 0.28, 0.16]);
-        draw(mPill, TC, DARK, m, [x + 0.08, 0.78, 0.86], [0.06, 0.5, 0.06]);
-      }
-      for (const q of [-1, 1]) {
-        const a = c.map((v, k) => v + rt[k] * q * 0.1), t = c.map((v, k) => v + rt[k] * q * 0.72 + fw[k] * 0.12 + (k === 1 ? fl : 0)), u = c.map((v, k) => v + rt[k] * q * 0.5 - fw[k] * 0.25 + (k === 1 ? fl * 0.6 : 0));
-        draw(mPill, boneBox(a, t, 0.22, 0.5, 0.04, fw, 0.04), ITEM_COLORS[LEAF], e);
-        draw(mPill, boneBox(a, u, 0.16, 0.34, 0.04, fw, 0.03), MOSS_COLOR, e);
-      }
-      return;
-    }
-    if (ft === "stick") {
-      draw(mPill, TC, b.col, m, [-0.08, 0, -0.08], [1.16, 0.8, 1.16]);
-      for (const [x, z] of [
-        [-0.2, 0.1],
-        [0.9, 0.1],
-        [-0.2, 0.65],
-        [0.9, 0.65],
-        [0.35, -0.22],
-        [0.35, 0.92]
-      ])
-        draw(mBall, TC, TEAL, m, [x, -0.04, z], [0.3, 0.22, 0.3]);
-      draw(
-        mBall,
-        TC,
-        WHITE,
-        [l[0], l[1], 0.05, 0],
-        [0.2, 0.3, 0.78],
-        [0.6, b.blink < 0 ? 0.07 : 0.58, 0.3]
-      );
-      if (b.blink >= 0) {
-        draw(mBall, TC, TEAL, m, [0.34, 0.42, 0.99], [0.32, 0.34, 0.14]);
-        draw(mBall, TC, DARK, m, [0.43, 0.49, 1.07], [0.14, 0.2, 0.09]);
-      }
-      return;
-    }
-    if (ft === "golem") {
-      draw(mBox, TC, b.col, m);
-      draw(mBox, TC, MOSS_COLOR, m, [-0.04, 0.86, -0.04], [1.08, 0.2, 1.08]);
-      draw(mBox, TC, ITEM_COLORS[BASALT], m, [-0.03, 0.08, -0.03], [1.06, 0.2, 1.06]);
-      draw(mPill, TC, DARK, m, [0.16, 0.5, 0.95], [0.68, 0.24, 0.08]);
-      const e = [l[0], l[1], 1.2, 0];
-      for (const x of [0.24, 0.6]) draw(mBox, TC, GLOW, e, [x, 0.55, 1], [0.16, 0.12, 0.05]);
-      draw(mBox, TC, DARK, m, [0.3, 0.32, 0.97], [0.4, 0.08, 0.05]);
-      const up = b.ground > 0 ? 0 : 0.28;
-      for (const x of [-0.36, 1.02]) {
-        draw(mBox, TC, ITEM_COLORS[BASALT], m, [x, 0.05 + up, 0.2], [0.34, 0.42, 0.6]);
-        draw(mBox, TC, b.col, m, [x + 0.05, 0.4 + up, 0.28], [0.24, 0.3, 0.4]);
-      }
-      for (const x of [0.12, 0.56])
-        draw(mBox, TC, ITEM_COLORS[BASALT], m, [x, -0.05, 0.1], [0.32, 0.14, 0.85]);
-      return;
-    }
-    draw(mPill, TC, b.col, m);
-    for (const [x, y, z] of [
-      [0.4, 0.92, 0.4],
-      [0.02, 0.6, 0.4],
-      [0.78, 0.6, 0.4],
-      [0.4, 0.62, 0.02],
-      [0.12, 0.86, 0.2],
-      [0.68, 0.86, 0.2]
-    ])
-      draw(mBall, TC, SPIKE, m, [x, y, z], [0.2, 0.3, 0.2]);
-    face(TC, l, b.blink < 0, 0.45, 0.22, 0.84);
-    for (const x of [0.14, 0.56]) draw(mPill, TC, DARK, m, [x, 0.6, 0.9], [0.3, 0.07, 0.1]);
-    draw(mPill, TC, DARK, m, [0.32, 0.16, 0.93], [0.36, 0.1, 0.07]);
-    for (const x of [0.38, 0.54]) draw(mBall, TC, WHITE, m, [x, 0.2, 0.97], [0.09, 0.08, 0.05]);
-  }
-  function drawBodies(pl) {
-    for (const g of globs) {
-      for (let i = 0; i < 8; i++)
-        for (let k = 0; k < 3; k++)
-          TC[i * 3 + k] = g.X[k] + ((i >> k & 1) - 0.5) * 0.34 * (1 + 0.18 * Math.sin(clock.time * 19 + k * 2));
-      const l = world.lightAt(...g.X);
-      draw(mBall, TC, SAP_COLOR, [l[0], l[1], 0.35, 0]);
-    }
-    for (const b of bodies) {
-      if (pl && !isNear(b.c, player, 60)) continue;
-      for (let i = 0; i < 24; i++) TC[i] = b.X[i] + b.off[i % 3];
-      const l = world.lightAt(b.c[0], b.c[1] + 0.3, b.c[2]);
-      if (b.foe) drawFoe(b, l);
-      else if (b.kind === "mob") {
-        const m = [l[0], l[1], 0, 1];
-        draw(mBox, TC, b.col, m);
-        draw(mPill, TC, CALD, m, [-0.05, 0.8, -0.05], [1.1, 0.27, 1.1]);
-        draw(mPill, TC, CALD, m, [0.1, 0.62, 0.86], [0.16, 0.3, 0.16]);
-        draw(mPill, TC, CALD, m, [0.72, 0.55, 0.86], [0.14, 0.35, 0.16]);
-        draw(mPill, TC, b.col, m, [0.46, 1.02, 0.46], [0.07, 0.25, 0.07]);
-        draw(mBall, TC, ITEM_COLORS[LEAF], m, [0.42, 1.2, 0.34], [0.36, 0.1, 0.2]);
-        face(TC, l, b.blink < 0, 0.45, 0.2, 0.93);
-        draw(mPill, TC, DARK, m, [0.43, 0.22, 0.96], [0.14, 0.06, 0.05]);
-        for (const x of [0.12, 0.6]) draw(mBall, TC, b.col, m, [x, -0.05, 0.7], [0.28, 0.16, 0.42]);
-      } else {
-        let c = ITEM_COLORS[b.id], e = b.id === LANTERN ? 1.1 : b.id === CRYSTAL ? 0.4 : 0;
-        if (b.fuse > 0 && Math.sin(b.fuse * b.fuse * -14) > 0) {
-          c = [1, 0.9, 0.7];
-          e = 0.8;
-        }
-        draw(mBox, TC, c, [l[0], l[1], e, 1]);
-        if (b.id === MOSS || b.id === FROST)
-          draw(
-            mBox,
-            TC,
-            ITEM_COLORS[CLAY],
-            [l[0], l[1], 0, 1],
-            [-0.015, -0.02, -0.015],
-            [1.03, 0.6, 1.03]
-          );
-        if (b.id === BARREL)
-          draw(
-            mBox,
-            TC,
-            [0.9, 0.9, 0.9],
-            [l[0], l[1], e, 0],
-            [-0.02, 0.38, -0.02],
-            [1.04, 0.24, 1.04]
-          );
-      }
-    }
-    for (const f of fallingBlocks.columns) {
-      if (Math.hypot(f.x - P.x, f.z - P.z) > 60) continue;
-      const st = Math.min(f.v * 6e-3, 0.09), w = 0.5 - st * 0.6;
-      f.ids.forEach((id, n) => {
-        for (let i = 0; i < 8; i++) {
-          const sw2 = st * 0.5 * Math.sin(clock.time * 17 + (n + (i >> 1 & 1)) * 1.3 + f.x);
-          TC[i * 3] = f.x + 0.5 + ((i & 1) * 2 - 1) * w + sw2;
-          TC[i * 3 + 1] = f.y + n + (i >> 1 & 1) * (1 + st) - st * 0.5;
-          TC[i * 3 + 2] = f.z + 0.5 + ((i >> 2) * 2 - 1) * w + sw2;
-        }
-        const l = world.lightAt(f.x + 0.5, f.y + n + 0.5, f.z + 0.5), e = id === LANTERN ? 1.1 : 0, ore = isOre(id);
-        draw(mBox, TC, tintedBlockColor(ore ? BASALT : id, f.x + 0.5, f.z + 0.5), [l[0], l[1], e, 1]);
-        if (id === MOSS || id === FROST)
-          draw(
-            mBox,
-            TC,
-            ITEM_COLORS[CLAY],
-            [l[0], l[1], 0, 1],
-            [-0.015, -0.02, -0.015],
-            [1.03, 0.6, 1.03]
-          );
-        if (id === BARREL)
-          draw(
-            mBox,
-            TC,
-            [0.9, 0.9, 0.9],
-            [l[0], l[1], 0, 0],
-            [-0.02, 0.38, -0.02],
-            [1.04, 0.24, 1.04]
-          );
-        if (ore)
-          draw(
-            mBox,
-            TC,
-            ITEM_COLORS[id],
-            [l[0], l[1], 0.2, 0],
-            [-0.02, 0.3, -0.02],
-            [1.04, 0.3, 1.04]
-          );
-      });
-    }
-    for (const p of game.particles.droplets) {
-      const s = p.size * Math.min(1, p.life * 3), v = Math.min(0.12, Math.hypot(...p.velocity) * 0.012);
-      for (let i = 0; i < 8; i++) {
-        const t = (i >> 1 & 1) - 0.5;
-        TC[i * 3] = p.position[0] + ((i & 1) - 0.5) * s + t * p.velocity[0] * v * 0.2;
-        TC[i * 3 + 1] = p.position[1] + t * (s + Math.abs(p.velocity[1]) * v * 0.1);
-        TC[i * 3 + 2] = p.position[2] + ((i >> 2) - 0.5) * s + t * p.velocity[2] * v * 0.2;
-      }
-      const l = world.lightAt(...p.position);
-      draw(mBall, TC, p.color, [l[0], l[1], 0, 0]);
-    }
-  }
-  function camPt(x, y, z) {
-    const { p, r, u, f } = cam;
-    return [0, 1, 2].map((k) => p[k] + r[k] * x + u[k] * y - f[k] * z);
-  }
-  function drawArm() {
-    const l = world.lightAt(...cam.p), m = [l[0], l[1], 0, 0.8], s = Math.sin(P.swing * Math.PI), A = camPt(0.5, -0.62, -0.28), H = camPt(0.34 - s * 0.2 + sw[0], -0.4 + s * 0.16 + sw[1], -0.72 - s * 0.22);
-    draw(mPill, boneBox(A, H, 0.2, 0.17, 0.18, cam.r, 0.06), LAR, m);
-    draw(
-      mBall,
-      boneBox(
-        H,
-        camPt(0.33 - s * 0.2 + sw[0] * 1.2, -0.37 + s * 0.16 + sw[1] * 1.2, -0.8 - s * 0.22),
-        0.19,
-        0.19,
-        0.19,
-        cam.r,
-        0.06
-      ),
-      LAR2,
-      m
-    );
-    const id = inventory.hotbar[inventory.selected];
-    if (!id) return;
-    const ht = inventory.heldTool;
-    if (ht || id === ROD) {
-      const q = (x, y, z) => camPt(x - s * 0.24 + sw[0] * 1.2, y - s * 0.14 + sw[1] * 1.2, z - s * 0.24), tc = ht ? ITEM_COLORS[id] : LAR, wd = ITEM_COLORS[ROD], O = [0.35, -0.42, -0.72], E = [0.19, 0.02 - s * 0.1, -0.98], at = (t, x = 0, y = 0) => q(lerp(O[0], E[0], t) + x, lerp(O[1], E[1], t) + y, lerp(O[2], E[2], t)), bar = (a, b, w0, w1, d) => draw(mBox, boneBox(a, b, w0, w1, d, cam.r, 0), tc, m);
-      draw(
-        mBox,
-        boneBox(at(0), at(ht && ht.type === 3 ? 0.45 : 1), 0.036, 0.036, 0.036, cam.r, 0.01),
-        wd,
-        m
-      );
-      if (!ht) return;
-      if (ht.type === 0) {
-        bar(at(0.93), at(0.93, -0.15, 0), 0.07, 0.05, 0.05);
-        bar(at(0.93, -0.14, 0.01), at(0.93, -0.2, -0.09), 0.05, 0.02, 0.04);
-        bar(at(0.93), at(0.93, 0.1, 0.06), 0.07, 0.03, 0.05);
-      } else if (ht.type === 1) {
-        bar(at(0.9, 0.02, 0), at(0.9, -0.09, -0.03), 0.09, 0.17, 0.04);
-        bar(at(0.9), at(0.9, 0.06, 0.02), 0.08, 0.06, 0.05);
-      } else if (ht.type === 2) {
-        bar(at(0.88), at(1.32), 0.11, 0.13, 0.03);
-        bar(at(1.32), at(1.42), 0.13, 0.05, 0.03);
-      } else {
-        bar(at(0.42, -0.08, -0.03), at(0.42, 0.08, 0.03), 0.04, 0.04, 0.05);
-        bar(at(0.44), at(1.35), 0.07, 0.06, 0.025);
-        bar(at(1.35), at(1.5), 0.06, 0.01, 0.02);
-      }
-      return;
-    }
-    if (!options.freeMode && inventory.counts[id] <= 0) return;
-    const c = [0.3 - s * 0.2 + sw[0] * 1.15, -0.23 + s * 0.18 + sw[1] * 1.15, -0.84 - s * 0.24], h = 0.115, co = TC;
-    for (let i = 0; i < 8; i++) {
-      const X = ((i & 1) * 2 - 1) * h, Y = ((i >> 1 & 1) * 2 - 1) * h, Z = ((i >> 2) * 2 - 1) * h, an = 0.6, t = Y > 0 ? 0.55 : 0, q = camPt(
-        c[0] + X * Math.cos(an) + Z * Math.sin(an) + sw[0] * t,
-        c[1] + Y + sw[1] * t * 0.6,
-        c[2] - X * Math.sin(an) + Z * Math.cos(an)
-      );
-      co[i * 3] = q[0];
-      co[i * 3 + 1] = q[1];
-      co[i * 3 + 2] = q[2];
-    }
-    const e = id === LANTERN ? 1.1 : 0;
-    draw(mBox, co, ITEM_COLORS[id], [l[0], l[1], e, 1]);
-    if (id === MOSS || id === FROST)
-      draw(
-        mBox,
-        co,
-        ITEM_COLORS[CLAY],
-        [l[0], l[1], 0, 1],
-        [-0.015, -0.02, -0.015],
-        [1.03, 0.6, 1.03]
-      );
-    if (id === BARREL)
-      draw(mBox, co, [0.9, 0.9, 0.9], [l[0], l[1], 0, 0], [-0.02, 0.38, -0.02], [1.04, 0.24, 1.04]);
-  }
-  function env() {
-    const sun = dayCycle.sunDirection(), h = sun[1];
-    dayCycle.updateDaylight();
-    const dusk = Math.max(0, 1 - Math.abs(h) / 0.32) * 0.8;
-    const top = mixColor([0.012, 0.012, 0.055], [0.15, 0.4, 0.62], dayCycle.daylight), hor = mixColor(
-      mixColor([0.03, 0.03, 0.1], [0.78, 0.79, 0.72], dayCycle.daylight),
-      [1, 0.42, 0.3],
-      dusk * smoothstep(-0.25, 0.05, h)
-    );
-    const L = h > -0.03 ? sun : sun.map((v) => -v), k = h > -0.03 ? smoothstep(-0.03, 0.18, h) : smoothstep(0.03, 0.2, -h);
-    return {
-      sun,
-      L,
-      top,
-      hor,
-      lc: h > -0.03 ? mixColor([1.3, 0.6, 0.32], [1.25, 1.1, 0.88], smoothstep(0.05, 0.4, h)).map((v) => v * k) : [0.13 * k, 0.19 * k, 0.3 * k],
-      amb: mixColor([0.075, 0.085, 0.17], [0.5, 0.6, 0.68], dayCycle.daylight)
-    };
-  }
-  function shadowM(L) {
-    const f = L.map((v) => -v), r = normalize(cross(f, [0, 1, 0.01])), u = cross(r, f), R = 38, tx = 2 * R / SHADOW_MAP_SIZE, c = [P.x, P.y, P.z];
-    const a = Math.round(dot(c, r) / tx) * tx, b = Math.round(dot(c, u) / tx) * tx, d = dot(c, f), N = 75;
-    return new Float32Array([
-      r[0] / R,
-      u[0] / R,
-      f[0] / N,
-      0,
-      r[1] / R,
-      u[1] / R,
-      f[1] / N,
-      0,
-      r[2] / R,
-      u[2] / R,
-      f[2] / N,
-      0,
-      -a / R,
-      -b / R,
-      -d / N,
-      1
-    ]);
-  }
-  function setT(p, vp) {
-    gl.useProgram(p.p);
-    gl.uniformMatrix4fv(p.u.uVP, false, vp);
-    gl.uniform1i(p.u.uField, 0);
-    gl.uniform3i(p.u.uBase, field.origin[0], field.origin[1], field.origin[2]);
-    gl.uniform1f(p.u.uT2, clock.time);
-    gl.uniform1f(p.u.uWob, options.softness);
-  }
-  function setC(p, E, sm, fogC, fog) {
-    gl.uniform3fv(p.u.uCam, cam.p);
-    gl.uniform3fv(p.u.uL, E.L);
-    gl.uniform3fv(p.u.uLc, E.lc);
-    gl.uniform3fv(p.u.uAmb, E.amb);
-    gl.uniform3fv(p.u.uFogC, fogC);
-    gl.uniform1f(p.u.uFog, fog);
-    if (p.u.uT) gl.uniform1f(p.u.uT, clock.time);
-    gl.uniform1f(p.u.uShOn, options.shadows ? 1 : 0);
-    gl.uniform1f(p.u.uPx, options.pixelated ? 1 : 0);
-    gl.uniform1i(p.u.uSh, 1);
-    gl.uniformMatrix4fv(p.u.uSM, false, sm);
-  }
-  function drawChunk(p, c, k) {
-    const m = c[k];
-    gl.uniform3i(p.u.uOrg, c.cx * 16, 0, c.cz * 16);
-    gl.bindVertexArray(m.v);
-    gl.drawElements(gl.TRIANGLES, m.n * 6, gl.UNSIGNED_INT, 0);
-  }
-  function render(dt) {
-    const dpr = Math.min(devicePixelRatio || 1, 1.5), w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
-    if (cv.width !== w || cv.height !== h) {
-      cv.width = w;
-      cv.height = h;
-    }
-    if (!w || !h) return;
-    calcCam(dt);
-    const E = env(), sm = shadowM(E.L);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_3D, fTex);
-    if (field.isAwake || clock.time < 1)
-      gl.texSubImage3D(
-        gl.TEXTURE_3D,
-        0,
-        0,
-        0,
-        0,
-        FIELD_SIZE.x,
-        FIELD_SIZE.z,
-        FIELD_SIZE.y,
-        gl.RGBA,
-        gl.FLOAT,
-        field.displacement
-      );
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, sTex);
-    gl.enable(gl.DEPTH_TEST);
-    gl.disable(gl.BLEND);
-    if (options.shadows) {
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, sFb);
-      gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset(1.5, 3);
-      gl.disable(gl.CULL_FACE);
-      setT(pTS, sm);
-      const pl2 = viewPlanes(sm);
-      for (const c of world.chunks.values())
-        if (c.opaqueMesh && visible(pl2, c.cx * 16, c.cz * 16)) drawChunk(pTS, c, "opaqueMesh");
-      curE = pES;
-      gl.useProgram(pES.p);
-      gl.uniformMatrix4fv(pES.u.uVP, false, sm);
-      drawBodies(true);
-      drawPlayer(true);
-      gl.disable(gl.POLYGON_OFFSET_FILL);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.bindTexture(gl.TEXTURE_2D, sTex);
-    }
-    gl.viewport(0, 0, w, h);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    const tf = 75 + clamp(Math.hypot(P.vx, P.vz) - 5, 0, 8) * 1.6;
-    fov += (tf * Math.PI / 180 - fov) * Math.min(1, dt * 6);
-    const as = w / h;
-    VP = multiplyMatrices(
-      perspectiveMatrix(fov, as, 0.05, 500),
-      viewMatrix(cam.p, cam.r, cam.u, cam.f)
-    );
-    const wet = world.isWaterAt(...cam.p);
-    $("water").style.opacity = wet ? 1 : 0;
-    gl.depthMask(false);
-    gl.disable(gl.DEPTH_TEST);
-    gl.useProgram(pK.p);
-    const tn = Math.tan(fov / 2);
-    gl.uniform3fv(
-      pK.u.uR,
-      cam.r.map((v) => v * tn * as)
-    );
-    gl.uniform3fv(
-      pK.u.uU,
-      cam.u.map((v) => v * tn)
-    );
-    gl.uniform3fv(pK.u.uF, cam.f);
-    gl.uniform3fv(pK.u.uTop, E.top);
-    gl.uniform3fv(pK.u.uHor, E.hor);
-    gl.uniform3fv(pK.u.uSun, E.sun);
-    gl.uniform1f(pK.u.uT, clock.time);
-    gl.uniform1f(pK.u.uNight, 1 - dayCycle.daylight);
-    gl.uniform2f(pK.u.uCamXZ, cam.p[0], cam.p[2]);
-    gl.bindVertexArray(lineVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthMask(true);
-    const fog = wet ? 20 : options.viewDistance * 16 - 4, fc = wet ? [0.05, 0.25, 0.6].map((v) => v * (0.15 + 0.85 * dayCycle.daylight)) : E.hor, pl = viewPlanes(VP), vis = [];
-    for (const c of world.chunks.values())
-      if ((c.opaqueMesh || c.clearMesh) && visible(pl, c.cx * 16, c.cz * 16)) {
-        c.d = (c.cx * 16 + 8 - cam.p[0]) ** 2 + (c.cz * 16 + 8 - cam.p[2]) ** 2;
-        vis.push(c);
-      }
-    vis.sort((a, b) => a.d - b.d);
-    setT(pT, VP);
-    setC(pT, E, sm, fc, fog);
-    gl.enable(gl.CULL_FACE);
-    for (const c of vis) if (c.opaqueMesh) drawChunk(pT, c, "opaqueMesh");
-    gl.disable(gl.CULL_FACE);
-    curE = pE;
-    gl.useProgram(pE.p);
-    gl.uniformMatrix4fv(pE.u.uVP, false, VP);
-    setC(pE, E, sm, fc, fog);
-    drawBodies(false);
-    if (!fpv) {
-      if (camL > 1.1) drawPlayer(true);
-    } else if (P.rag) drawPlayer(false);
-    if (game.aim.block && running) {
-      const v = [], q = [];
-      for (let i = 0; i < 8; i++) {
-        const X = game.aim.block.block[0] + (i & 1), Y = game.aim.block.block[1] + (i >> 1 & 1), Z = game.aim.block.block[2] + (i >> 2), o = [0, 0, 0];
-        field.addNodeOffset(X, Y, Z, o);
-        const g = 0.012;
-        q.push([
-          X + o[0] + ((i & 1) * 2 - 1) * g,
-          Y + o[1] + ((i >> 1 & 1) * 2 - 1) * g,
-          Z + o[2] + ((i >> 2) * 2 - 1) * g
-        ]);
-      }
-      for (const [a, b] of [
-        [0, 1],
-        [2, 3],
-        [4, 5],
-        [6, 7],
-        [0, 2],
-        [1, 3],
-        [4, 6],
-        [5, 7],
-        [0, 4],
-        [1, 5],
-        [2, 6],
-        [3, 7]
-      ])
-        v.push(...q[a], ...q[b]);
-      gl.useProgram(pL.p);
-      gl.uniformMatrix4fv(pL.u.uVP, false, VP);
-      gl.uniform4f(pL.u.uCol, 1, 1, 1, 0.85);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.bindVertexArray(lineVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(v));
-      gl.drawArrays(gl.LINES, 0, 24);
-    }
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    setT(pT, VP);
-    setC(pT, E, sm, fc, fog);
-    for (let i = vis.length; i--; ) if (vis[i].clearMesh) drawChunk(pT, vis[i], "clearMesh");
-    gl.disable(gl.BLEND);
-    if (fpv && !P.rag && running) {
-      gl.useProgram(pE.p);
-      gl.depthRange(0, 0.02);
-      const v = multiplyMatrices(
-        perspectiveMatrix(1.2, as, 0.05, 10),
-        viewMatrix(cam.p, cam.r, cam.u, cam.f)
-      );
-      gl.uniformMatrix4fv(pE.u.uVP, false, v);
-      gl.uniform1f(pE.u.uShOn, 0);
-      drawArm();
-      gl.depthRange(0, 1);
-    }
-    gl.bindVertexArray(null);
-  }
+  var chunkRenderer = new ChunkRenderer(gl, new ChunkMesher(world));
+  var chunkLoader = new ChunkLoader(world, options, chunkRenderer);
+  var renderer = new Renderer(gl, game, chunkRenderer);
+  events.on("screen:shaken", (shaking) => game.camera.shake(shaking));
   var hudBar = $("bar");
   inventory.hotbar.forEach((id, i) => {
     const s = document.createElement("div");
@@ -7576,8 +8139,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     P.fly = false;
     save = null;
     for (const c of world.chunks.values()) {
-      upload(c.opaqueMesh, null, 0);
-      upload(c.clearMesh, null, 0);
+      chunkRenderer.discard(c);
     }
     world.startOver(seed);
     entities.clear();
@@ -7674,8 +8236,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       else ragdoll.start();
     }
     if (e.code === "KeyV") {
-      if (P.rag) P.ragCam3 = !P.ragCam3;
-      else P.cam3 = !P.cam3;
+      game.camera.toggleView();
     }
     if (e.code === "KeyQ") game.hands.throwBlock();
   });
@@ -7751,7 +8312,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     last = now;
     if (dt <= 0) dt = 1e-3;
     fps += (1 / dt - fps) * 0.05;
-    updateChunks(P.x, P.z, running ? 6 : 12);
+    chunkLoader.update(player, running ? 6 : 12);
     if (running) {
       stepGame(game, dt);
       showBoss();
@@ -7787,7 +8348,8 @@ Próximo: ${goals.currentText}` : "");
         P.pitch = -0.12;
       }
     }
-    render(dt);
+    renderer.render(dt, running);
+    $("water").style.opacity = renderer.isUnderwater ? 1 : 0;
   }
   inventory.refresh();
   requestAnimationFrame(frame);
