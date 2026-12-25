@@ -1,4 +1,5 @@
 /** Faz o tempo do jogo passar, na ordem certa. */
+import { random } from '../core/math.js';
 
 /** No máximo tantos segundos em cada passo da física; mais que isso, ela treme. */
 const MAX_STEP = 0.0168;
@@ -28,4 +29,22 @@ export function stepGame(game, dt) {
   game.survival.step(dt);
   game.hands.step(dt);
   game.waterFlow.step(dt);
+}
+
+/** Com o jogo parado, só a gelatina em volta do jogador continua balançando. */
+export function stepIdle(game, dt) {
+  const { player, field } = game;
+  game.clock.advance(dt);
+  field.follow(player.x, player.y + 1, player.z);
+  if (random() < dt * 1.2) {
+    const place = [player.x + random(-8, 8), player.y + random(-2, 2), player.z + random(-8, 8)];
+    field.push(place, [0, -3, 0], 3, 2);
+  }
+  field.step(Math.min(dt, MAX_STEP));
+}
+
+/** Na abertura, o olhar gira devagar para mostrar o mundo. */
+export function lookAround({ player }, dt) {
+  player.yaw += dt * 0.05;
+  player.pitch = -0.12;
 }

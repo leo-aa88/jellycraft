@@ -641,6 +641,42 @@ h3 {
   };
   var positiveModulo = (value, size) => (value % size + size) % size;
 
+  // src/audio/music.js
+  var NOTES = [261.6, 293.7, 329.6, 392, 440, 523.3, 587.3];
+  var Music = class {
+    #synth;
+    #nextNoteAt = 0;
+    /** Recebe o sintetizador que faz os sons. */
+    constructor(synth2) {
+      this.#synth = synth2;
+    }
+    /** Toca a próxima nota, se já for hora. `daylight` vai de 0 (noite) a 1 (dia). */
+    update(daylight) {
+      const synth2 = this.#synth;
+      if (!synth2.isOn || synth2.time < this.#nextNoteAt) return;
+      this.#nextNoteAt = synth2.time + random(0.35, 1.9);
+      const note = NOTES[Math.floor(random(7))] * (daylight < 0.3 ? 0.5 : 1);
+      synth2.tone({
+        from: note,
+        to: note * 0.997,
+        seconds: 1.6,
+        volume: 0.035,
+        wave: "triangle",
+        wobble: 4.5
+      });
+      if (random() < 0.3) {
+        synth2.tone({
+          from: note * 1.5,
+          to: note * 1.496,
+          seconds: 1.8,
+          volume: 0.022,
+          wobble: 5,
+          delay: 0.12
+        });
+      }
+    }
+  };
+
   // src/core/vec3.js
   var dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
   var cross = (a, b) => [
@@ -693,7 +729,7 @@ h3 {
   };
   var LANDING_DISTANCE = 26;
   var SECONDS_BETWEEN_LANDINGS = 0.05;
-  function bindSounds(events2, sounds, { player: player2, clock: clock2 }) {
+  function bindSounds(events2, sounds, { player, clock }) {
     for (const [event, name] of Object.entries(SOUND_OF)) events2.on(event, () => sounds[name]());
     events2.on("player:landed", ({ strength }) => sounds.land(strength));
     events2.on("ragdoll:hit-ground", ({ strength }) => sounds.land(strength));
@@ -703,10 +739,10 @@ h3 {
       sounds.golemStomp();
     });
     events2.on("body:landed", ({ body }) => {
-      if (isNear(body.center, player2, 22)) sounds.softLand();
+      if (isNear(body.center, player, 22)) sounds.softLand();
     });
     events2.on("critter:hopped", ({ critter }) => {
-      if (isNear(critter.center, player2, 14)) sounds.critterHop();
+      if (isNear(critter.center, player, 14)) sounds.critterHop();
     });
     events2.on("creature:died", ({ creature }) => {
       sounds.pop();
@@ -714,13 +750,186 @@ h3 {
     });
     let lastLanding = 0;
     events2.on("blocks:landed", ({ column }) => {
-      const distance = Math.hypot(column.x - player2.x, column.z - player2.z);
+      const distance = Math.hypot(column.x - player.x, column.z - player.z);
       if (distance >= LANDING_DISTANCE) return;
-      if (clock2.time - lastLanding <= SECONDS_BETWEEN_LANDINGS) return;
-      lastLanding = clock2.time;
+      if (clock.time - lastLanding <= SECONDS_BETWEEN_LANDINGS) return;
+      lastLanding = clock.time;
       sounds.land(clamp(column.speed / 16, 0.15, 0.9));
     });
   }
+
+  // src/audio/sound-effects.js
+  function createSoundEffects(synth2) {
+    const squish = (volume, frequency, seconds) => synth2.squish({ volume, frequency, seconds });
+    const tone = (from, to, seconds, volume, wave2, wobble, delay) => synth2.tone({ from, to, seconds, volume, wave: wave2, wobble, delay });
+    return {
+      // jogador
+      step: () => squish(0.16, 520, 0.1),
+      jump: () => tone(190, 420, 0.16, 0.12),
+      /** Queda no chão; `force` vai de 0 a 1. */
+      land(force) {
+        squish(0.3 * force, 420, 0.2);
+        tone(150, 70, 0.22, 0.22 * force, "sine", 14);
+      },
+      bounce: () => tone(170, 520, 0.38, 0.26, "triangle", 19),
+      goLimp() {
+        tone(480, 90, 0.55, 0.22, "triangle", 11);
+        squish(0.4, 500, 0.3);
+      },
+      standUp: () => tone(120, 520, 0.3, 0.18, "triangle", 16),
+      hurt() {
+        tone(330, 120, 0.25, 0.3, "triangle", 28);
+        squish(0.5, 700, 0.15);
+      },
+      collect: () => tone(620, 1150, 0.09, 0.09),
+      eat() {
+        tone(620, 1150, 0.09, 0.09);
+        squish(0.4, 900, 0.2);
+      },
+      // blocos e itens
+      scrape: () => squish(0.2, 650, 0.09),
+      pop() {
+        squish(0.4, 1100, 0.12);
+        tone(300, 760, 0.11, 0.2);
+      },
+      place() {
+        squish(0.35, 600, 0.13);
+        tone(420, 210, 0.14, 0.18);
+      },
+      hit() {
+        squish(0.4, 850, 0.13);
+        tone(520, 260, 0.2, 0.14, "triangle", 24);
+      },
+      putInGrid: () => squish(0.15, 700, 0.07),
+      craft() {
+        [523, 659, 784].forEach(
+          (note, i) => tone(note, note * 1.01, 0.18, 0.12, "triangle", 0, i * 0.07)
+        );
+      },
+      fuse: () => squish(0.3, 3800, 0.5),
+      explode() {
+        squish(1.3, 320, 0.9);
+        tone(120, 32, 0.9, 0.8, "sine", 7);
+        tone(700, 120, 0.4, 0.2, "triangle", 20);
+      },
+      softLand: () => squish(0.15, 500, 0.12),
+      // bichos e inimigos
+      critterHop: () => tone(random(330, 560), random(600, 800), 0.12, 0.05, "triangle", 18),
+      spikeHop: () => tone(random(150, 230), random(90, 120), 0.16, 0.07, "sawtooth", 26),
+      stickyHop: () => tone(random(300, 380), random(180, 220), 0.16, 0.07, "sawtooth", 26),
+      stickyBite: () => squish(0.35, 420, 0.2),
+      spit() {
+        squish(0.4, 480, 0.2);
+        tone(260, 110, 0.2, 0.16, "triangle", 20);
+      },
+      globSplat: () => squish(0.25, 600, 0.14),
+      mothDive: () => tone(700, 380, 0.35, 0.1, "triangle", 30),
+      rollerWarning: () => tone(90, 150, 0.8, 0.16, "square", 22),
+      rollerCharge: () => tone(110, 240, 0.5, 0.2, "sawtooth", 14),
+      golemHop: () => tone(80, 55, 0.3, 0.25, "sawtooth", 12),
+      golemStomp: () => tone(70, 34, 0.5, 0.5, "sine", 9)
+    };
+  }
+
+  // src/audio/synth.js
+  var SILENCE = 1e-4;
+  var Synth = class {
+    #context = null;
+    #output = null;
+    #noise = null;
+    /**
+     * Liga o som. O navegador só permite isso depois de um clique do jogador.
+     * Se o navegador não tiver som, o jogo segue mudo.
+     */
+    start(volume) {
+      if (this.#context) {
+        this.#context.resume();
+        return;
+      }
+      try {
+        this.#context = new (window.AudioContext || window.webkitAudioContext)();
+        this.#output = this.#context.createGain();
+        this.#output.gain.value = volume;
+        const limiter = this.#context.createDynamicsCompressor();
+        this.#output.connect(limiter).connect(this.#context.destination);
+        this.#noise = this.#createNoise();
+      } catch {
+        this.#context = null;
+      }
+    }
+    /** Diz se o som está ligado. */
+    get isOn() {
+      return this.#context !== null;
+    }
+    /** Relógio do som, em segundos. */
+    get time() {
+      return this.#context.currentTime;
+    }
+    /** Muda o volume geral, de 0 a 1. */
+    setVolume(volume) {
+      if (this.#output) this.#output.gain.value = volume;
+    }
+    /** Um segundo de chiado, usado como matéria-prima dos sons molhados. */
+    #createNoise() {
+      const buffer = this.#context.createBuffer(
+        1,
+        this.#context.sampleRate,
+        this.#context.sampleRate
+      );
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      return buffer;
+    }
+    /**
+     * Toca uma nota que escorrega de um tom a outro.
+     * `wobble` é quantas vezes por segundo ela treme; `delay` atrasa o começo.
+     */
+    tone({ from, to, seconds, volume, wave: wave2 = "sine", wobble = 0, delay = 0 }) {
+      if (!this.#context) return;
+      const start = this.#context.currentTime + delay;
+      const end = start + seconds;
+      const oscillator = this.#context.createOscillator();
+      const gain = this.#context.createGain();
+      oscillator.type = wave2;
+      oscillator.frequency.setValueAtTime(from, start);
+      oscillator.frequency.exponentialRampToValueAtTime(to, end);
+      if (wobble) this.#addWobble(oscillator, from, wobble, start, end);
+      gain.gain.setValueAtTime(SILENCE, start);
+      gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(SILENCE, end);
+      oscillator.connect(gain).connect(this.#output);
+      oscillator.start(start);
+      oscillator.stop(end + 0.02);
+    }
+    /** Faz o tom de uma nota tremer. */
+    #addWobble(oscillator, frequency, wobble, start, end) {
+      const shaker = this.#context.createOscillator();
+      const amount = this.#context.createGain();
+      shaker.frequency.value = wobble;
+      amount.gain.value = frequency * 0.18;
+      shaker.connect(amount).connect(oscillator.frequency);
+      shaker.start(start);
+      shaker.stop(end);
+    }
+    /** Toca um chiado curto de gelatina; `frequency` maior soa mais fino. */
+    squish({ volume = 0.3, frequency = 700, seconds = 0.14 } = {}) {
+      if (!this.#context) return;
+      const start = this.#context.currentTime;
+      const source = this.#context.createBufferSource();
+      const filter = this.#context.createBiquadFilter();
+      const gain = this.#context.createGain();
+      source.buffer = this.#noise;
+      filter.type = "bandpass";
+      filter.Q.value = 3;
+      filter.frequency.setValueAtTime(frequency * random(0.8, 1.25), start);
+      filter.frequency.exponentialRampToValueAtTime(frequency * 0.35, start + seconds);
+      gain.gain.setValueAtTime(volume, start);
+      gain.gain.exponentialRampToValueAtTime(SILENCE, start + seconds);
+      source.connect(filter).connect(gain).connect(this.#output);
+      source.start(start, random(0.7));
+      source.stop(start + seconds);
+    }
+  };
 
   // src/core/quat.js
   function multiplyRotations(a, b) {
@@ -1119,25 +1328,25 @@ h3 {
   // src/entities/foes/golem.js
   var STOMP_REACH = 6.5;
   var SHAKE_REACH = 18;
-  function stomp(foe, { player: player2, survival: survival2, ragdoll: ragdoll2, field: field2, particles, events: events2 }) {
+  function stomp(foe, { player, survival, ragdoll, field, particles, events: events2 }) {
     const [x, centerY, z] = foe.center;
     const y = centerY - foe.size * 0.5;
-    field2.push([x, y, z], [0, -6, 0], 7, 12);
+    field.push([x, y, z], [0, -6, 0], 7, 12);
     events2.emit("golem:stomped");
     particles.burst(x, y + 0.2, z, ITEM_COLORS[CLAY], 10, 6);
-    const distance = Math.hypot(player2.x - x, player2.z - z);
+    const distance = Math.hypot(player.x - x, player.z - z);
     if (distance < SHAKE_REACH) {
       const strength = 0.75 * (1 - distance / SHAKE_REACH);
       events2.emit("screen:shaken", { strength, keepStronger: true });
     }
-    const isOnFloor = player2.isOnGround || ragdoll2.isActive;
-    const isHit = distance < STOMP_REACH && Math.abs(player2.y - y) < 2 && isOnFloor;
-    if (!isHit || !survival2.canBeAttacked || survival2.safeFor > 0) return;
+    const isOnFloor = player.isOnGround || ragdoll.isActive;
+    const isHit = distance < STOMP_REACH && Math.abs(player.y - y) < 2 && isOnFloor;
+    if (!isHit || !survival.canBeAttacked || survival.safeFor > 0) return;
     const push = 6 / (distance + 0.5);
-    survival2.hurt(4, (player2.x - x) * push, (player2.z - z) * push);
-    player2.vy = 9;
-    player2.isOnGround = false;
-    if (distance < 3.5 && !ragdoll2.isActive && !survival2.isDead) ragdoll2.start(1.6);
+    survival.hurt(4, (player.x - x) * push, (player.z - z) * push);
+    player.vy = 9;
+    player.isOnGround = false;
+    if (distance < 3.5 && !ragdoll.isActive && !survival.isDead) ragdoll.start(1.6);
   }
   var golem = {
     key: "golem",
@@ -1169,19 +1378,19 @@ h3 {
   // src/entities/foes/moth.js
   var DIVE_SPEED = 9.5;
   var CRUISE_SPEED = 5;
-  function dive(foe, view, { player: player2 }) {
-    const toPlayer = [view.dx, player2.y + 1 - foe.center[1], view.dz];
+  function dive(foe, view, { player }) {
+    const toPlayer = [view.dx, player.y + 1 - foe.center[1], view.dz];
     const length = Math.hypot(...toPlayer) || 1;
     if (foe.stateTime <= 0 || view.isTouching) foe.calmDown(random(2, 3.6));
     return toPlayer.map((value) => value / length * DIVE_SPEED);
   }
   function circle(foe, view, game2) {
-    const { player: player2, world: world2, clock: clock2, events: events2 } = game2;
+    const { player, world: world2, clock, events: events2 } = game2;
     const { center, flightPhase } = foe;
     const { isChasing } = view;
-    const x = isChasing ? player2.x + Math.cos(flightPhase) * 4.5 : center[0] + Math.cos(flightPhase) * 3;
-    const z = isChasing ? player2.z + Math.sin(flightPhase) * 4.5 : center[2] + Math.sin(flightPhase) * 3;
-    const y = (isChasing ? player2.y + 3.4 : center[1]) + Math.sin(clock2.time * 2.3 + flightPhase) * 0.6;
+    const x = isChasing ? player.x + Math.cos(flightPhase) * 4.5 : center[0] + Math.cos(flightPhase) * 3;
+    const z = isChasing ? player.z + Math.sin(flightPhase) * 4.5 : center[2] + Math.sin(flightPhase) * 3;
+    const y = (isChasing ? player.y + 3.4 : center[1]) + Math.sin(clock.time * 2.3 + flightPhase) * 0.6;
     const velocity = [x - center[0], (y - center[1]) * 1.6, z - center[2]].map(
       (value) => clamp(value, -CRUISE_SPEED, CRUISE_SPEED)
     );
@@ -1241,7 +1450,7 @@ h3 {
       velocities[i + 1] -= (forwardX * x + forwardZ * z) * SPIN * 0.5 * amount;
     }
   }
-  function charge(foe, dt, { world: world2, field: field2, events: events2 }) {
+  function charge(foe, dt, { world: world2, field, events: events2 }) {
     const forwardX = Math.sin(foe.chargeDirection);
     const forwardZ = Math.cos(foe.chargeDirection);
     const { center } = foe;
@@ -1261,7 +1470,7 @@ h3 {
       return;
     }
     const point = [center[0] + forwardX * 0.7, center[1], center[2] + forwardZ * 0.7];
-    field2.push(point, [forwardX * 7, 0, forwardZ * 7], 2.6, 2);
+    field.push(point, [forwardX * 7, 0, forwardZ * 7], 2.6, 2);
     foe.enter(DIZZY, 2.4);
     foe.tumbles = false;
     foe.kick(-forwardX * 8, 5, -forwardZ * 8, 1);
@@ -1280,13 +1489,13 @@ h3 {
     /** Quanto os golpes do jogador o empurram; o normal é 1. */
     knockback: 0.55,
     /** Rolando, atropela; parado, só encosta. */
-    touchPlayer(foe, view, { survival: survival2, ragdoll: ragdoll2, hurtByTouch }) {
+    touchPlayer(foe, view, { survival, ragdoll, hurtByTouch }) {
       if (foe.state !== CHARGING) {
         hurtByTouch(foe, view);
         return;
       }
-      survival2.hurt(4, Math.sin(foe.heading) * 10, Math.cos(foe.heading) * 10);
-      if (!ragdoll2.isActive && !survival2.isDead) ragdoll2.start(1.5);
+      survival.hurt(4, Math.sin(foe.heading) * 10, Math.cos(foe.heading) * 10);
+      if (!ragdoll.isActive && !survival.isDead) ragdoll.start(1.5);
       foe.calmDown(1.6);
     },
     /** Faz o que o estado pede; calmo, procura uma chance de disparar. */
@@ -1437,11 +1646,11 @@ h3 {
   var SapBalls = class {
     balls = [];
     /** Usa o jogador e a vida dele para saber quem foi acertado. */
-    constructor({ player: player2, survival: survival2, collision, field: field2, particles, events: events2 }) {
-      this.player = player2;
-      this.survival = survival2;
+    constructor({ player, survival, collision, field, particles, events: events2 }) {
+      this.player = player;
+      this.survival = survival;
       this.collision = collision;
-      this.field = field2;
+      this.field = field;
       this.particles = particles;
       this.events = events2;
     }
@@ -1451,8 +1660,8 @@ h3 {
     }
     /** Diz se um ponto está dentro do corpo do jogador. */
     #hitsPlayer([x, y, z]) {
-      const { player: player2 } = this;
-      return this.survival.canBeAttacked && Math.hypot(x - player2.x, z - player2.z) < 0.55 && y > player2.y - 0.1 && y < player2.y + HEIGHT + 0.1;
+      const { player } = this;
+      return this.survival.canBeAttacked && Math.hypot(x - player.x, z - player.z) < 0.55 && y > player.y - 0.1 && y < player.y + HEIGHT + 0.1;
     }
     /** Avança as bolas; as que acertam algo estouram. */
     step(dt) {
@@ -1483,16 +1692,16 @@ h3 {
   };
 
   // src/entities/foes/spit.js
-  function spitAt(foe, { player: player2, sapBalls, events: events2 }) {
+  function spitAt(foe, { player, sapBalls, events: events2 }) {
     const { center, heading, size } = foe;
     const mouth = [
       center[0] + Math.sin(heading) * 0.5,
       center[1] + size * 0.45,
       center[2] + Math.cos(heading) * 0.5
     ];
-    const dx = player2.x + player2.vx * 0.3 - mouth[0];
-    const dz = player2.z + player2.vz * 0.3 - mouth[2];
-    const dy = player2.y + 1 - mouth[1];
+    const dx = player.x + player.vx * 0.3 - mouth[0];
+    const dz = player.z + player.vz * 0.3 - mouth[2];
+    const dy = player.y + 1 - mouth[1];
     const time = clamp(Math.hypot(dx, dz) / 12, 0.35, 1.3);
     sapBalls.launch(mouth, [
       dx / time + random(-0.5, 0.5),
@@ -1534,33 +1743,33 @@ h3 {
   };
 
   // src/entities/foes/stick.js
-  function shakeOff({ player: player2, particles, events: events2 }) {
-    const foe = player2.clingingFoe;
+  function shakeOff({ player, particles, events: events2 }) {
+    const foe = player.clingingFoe;
     if (!foe) return;
-    player2.clingingFoe = null;
+    player.clingingFoe = null;
     foe.state = CALM;
     foe.cooldown = 4;
     foe.thinkIn = 1.5;
-    const angle = player2.yaw + random(-0.6, 0.6);
+    const angle = player.yaw + random(-0.6, 0.6);
     foe.kick(-Math.sin(angle) * 8, 6, -Math.cos(angle) * 8, 3);
     foe.health -= 1;
     events2.emit("sticky:released");
     particles.burst(...foe.center, foe.color, 8);
   }
   function cling(foe, view, dt, game2) {
-    const { player: player2, survival: survival2, ragdoll: ragdoll2, events: events2 } = game2;
-    if (!view.canAttack || ragdoll2.isActive || foe.isHeld || view.distance > 4) {
-      if (ragdoll2.isActive && view.canAttack) shakeOff(game2);
+    const { player, survival, ragdoll, events: events2 } = game2;
+    if (!view.canAttack || ragdoll.isActive || foe.isHeld || view.distance > 4) {
+      if (ragdoll.isActive && view.canAttack) shakeOff(game2);
       else {
-        player2.clingingFoe = null;
+        player.clingingFoe = null;
         foe.cooldown = 3;
       }
       return;
     }
-    const { forward } = player2.sides;
+    const { forward } = player.sides;
     const { center, averageVelocity } = foe;
-    const place = [player2.x + forward[0] * 0.5, player2.y + 0.95, player2.z + forward[2] * 0.5];
-    const playerVelocity = [player2.vx, player2.vy, player2.vz];
+    const place = [player.x + forward[0] * 0.5, player.y + 0.95, player.z + forward[2] * 0.5];
+    const playerVelocity = [player.vx, player.vy, player.vz];
     foe.heading = view.angle;
     const [x, y, z] = place.map(
       (value, axis) => ((value - center[axis]) * 240 - (averageVelocity[axis] - playerVelocity[axis]) * 22) * dt + (axis === 1 ? GRAVITY * dt : 0)
@@ -1568,8 +1777,8 @@ h3 {
     foe.push(x, y, z);
     if (foe.stateTime > 0) return;
     foe.stateTime = 1.4;
-    survival2.safeFor = 0;
-    survival2.hurt(1);
+    survival.safeFor = 0;
+    survival.hurt(1);
     events2.emit("sticky:bit");
   }
   var stick = {
@@ -1583,9 +1792,9 @@ h3 {
     tip: "Grudento: ele se agarra em você. Aperte R para se soltar!",
     rareLoot: CLAY,
     /** Agarra o jogador, se ainda não houver outro agarrado. */
-    touchPlayer(foe, view, { player: player2, ragdoll: ragdoll2, events: events2 }) {
-      if (player2.clingingFoe || foe.cooldown > 0 || ragdoll2.isActive) return;
-      player2.clingingFoe = foe;
+    touchPlayer(foe, view, { player, ragdoll, events: events2 }) {
+      if (player.clingingFoe || foe.cooldown > 0 || ragdoll.isActive) return;
+      player.clingingFoe = foe;
       foe.stateTime = 1;
       events2.emit("sticky:grabbed");
       events2.emit("message", "Um Grudento te agarrou! Aperte R para se soltar.");
@@ -1606,10 +1815,10 @@ h3 {
   // src/game/simulation.js
   var MAX_STEP = 0.0168;
   function stepPhysics(game2, dt) {
-    const { player: player2, field: field2 } = game2;
+    const { player, field } = game2;
     game2.clock.advance(dt);
     game2.collision.startStep();
-    field2.follow(player2.x, player2.y + 1, player2.z);
+    field.follow(player.x, player.y + 1, player.z);
     game2.movement.step(dt);
     if (!game2.ragdoll.isActive) game2.limbs.step(dt);
     game2.armSway.step(dt);
@@ -1617,7 +1826,7 @@ h3 {
     game2.particles.step(dt);
     game2.sapBalls.step(dt);
     game2.fallingBlocks.step(dt);
-    field2.step(dt);
+    field.step(dt);
   }
   function stepGame(game2, dt) {
     game2.dayCycle.advance(dt);
@@ -1627,6 +1836,20 @@ h3 {
     game2.survival.step(dt);
     game2.hands.step(dt);
     game2.waterFlow.step(dt);
+  }
+  function stepIdle(game2, dt) {
+    const { player, field } = game2;
+    game2.clock.advance(dt);
+    field.follow(player.x, player.y + 1, player.z);
+    if (random() < dt * 1.2) {
+      const place = [player.x + random(-8, 8), player.y + random(-2, 2), player.z + random(-8, 8)];
+      field.push(place, [0, -3, 0], 3, 2);
+    }
+    field.step(Math.min(dt, MAX_STEP));
+  }
+  function lookAround({ player }, dt) {
+    player.yaw += dt * 0.05;
+    player.pitch = -0.12;
   }
 
   // src/save/storage.js
@@ -1850,9 +2073,9 @@ h3 {
     lostTrunks = [];
     #settling = false;
     /** Recebe o mundo, as opções (jeito da gravidade) e o quadro de avisos. */
-    constructor(world2, options2, events2) {
+    constructor(world2, options, events2) {
       this.world = world2;
-      this.options = options2;
+      this.options = options;
       this.events = events2;
     }
     /** Não há nada caindo nem prestes a cair. */
@@ -2059,7 +2282,7 @@ h3 {
   var SAME_NAME = Object.fromEntries(
     ["x", "y", "z", "vx", "vy", "vz", "yaw", "pitch"].map((name) => [name, name])
   );
-  function createPlayerView({ player: player2, ragdoll: ragdoll2, survival: survival2, dayCycle: dayCycle2, camera }) {
+  function createPlayerView({ player, ragdoll, survival, dayCycle, camera }) {
     const view = {};
     addAliases(
       view,
@@ -2075,19 +2298,19 @@ h3 {
         fly: "isFlying",
         low: "crouch"
       },
-      () => player2
+      () => player
     );
     addAliases(
       view,
       { rag: "isActive", auto: "getUpAfter", ragT: "time", flop: "nextFlop", tr: "nextBounce" },
-      () => ragdoll2
+      () => ragdoll
     );
     addAliases(
       view,
       { hp: "health", air: "air", dead: "deadFor", inv: "safeFor", reg: "healTimer" },
-      () => survival2
+      () => survival
     );
-    addAliases(view, { night: "nights" }, () => dayCycle2);
+    addAliases(view, { night: "nights" }, () => dayCycle);
     addAliases(view, { cam3: "thirdPerson", ragCam3: "thirdPersonWhenLimp" }, () => camera);
     return view;
   }
@@ -2128,50 +2351,126 @@ h3 {
   }
   function exposeGame(game2, frameInfo) {
     aliasBodies();
-    const { world: world2, field: field2, inventory: inventory2, craftingGrid: craftingGrid2, fallingBlocks: fallingBlocks2, entities: entities2 } = game2;
+    const { world: world2, field, inventory, craftingGrid, fallingBlocks, entities } = game2;
     const { terrain } = world2;
     window.JellyCraft = {
       P: createPlayerView(game2),
-      bodies: entities2.bodies,
+      bodies: entities.bodies,
       keys: game2.input.keys,
       opt: game2.options.values,
-      inv: () => inventory2.counts,
-      falls: fallingBlocks2.columns,
-      gq: fallingBlocks2.waiting,
-      settle: () => fallingBlocks2.settle(),
+      inv: () => inventory.counts,
+      falls: fallingBlocks.columns,
+      gq: fallingBlocks.waiting,
+      settle: () => fallingBlocks.settle(),
       treeAt: (x, z) => terrain.treeAt(x, z),
-      treeQ: fallingBlocks2.lostTrunks,
+      treeQ: fallingBlocks.lostTrunks,
       makeFoe: (key, x, y, z) => new Foe(SPECIES[key], x, y, z),
       globs: game2.sapBalls.balls,
       FT: SPECIES,
       spawnFoes: () => game2.spawner.spawnFoe(),
       pickFoe: (isCave) => game2.spawner.chooseSpecies(isCave).key,
-      give: (id, quantity) => inventory2.give(id, quantity),
-      match: () => craftingGrid2.findRecipe(),
-      grid: () => craftingGrid2.cells.map((cell) => cell && { id: cell.id, n: cell.count }),
-      dur: () => inventory2.usesLeft,
-      held: () => inventory2.heldTool,
+      give: (id, quantity) => inventory.give(id, quantity),
+      match: () => craftingGrid.findRecipe(),
+      grid: () => craftingGrid.cells.map((cell) => cell && { id: cell.id, n: cell.count }),
+      dur: () => inventory.usesLeft,
+      held: () => inventory.heldTool,
       goal: () => game2.goals.completed,
       hurt: (amount, pushX, pushZ) => game2.survival.hurt(amount, pushX, pushZ),
       eat: () => game2.survival.eat(),
-      HOT: inventory2.hotbar,
+      HOT: inventory.hotbar,
       biome: (x, z) => terrain.biomeAt(x, z),
       topY: (x, z) => world2.topBlockHeight(x, z),
       getB: (x, y, z) => world2.getBlock(x, y, z),
       setB: (x, y, z, id) => world2.setBlock(x, y, z, id),
-      poke: (x, y, z, forceX, forceY, forceZ, burst, radius) => field2.push([x, y, z], [forceX, forceY, forceZ], radius, burst),
+      poke: (x, y, z, forceX, forceY, forceZ, burst, radius) => field.push([x, y, z], [forceX, forceY, forceZ], radius, burst),
       startRag: (getUpAfter) => game2.ragdoll.start(getUpAfter),
       endRag: () => game2.ragdoll.stop(),
       explode: (x, y, z) => game2.explosions.explode(x, y, z),
       RX: game2.limbs.positions,
-      D: field2.displacement,
-      V: field2.velocity,
+      D: field.displacement,
+      V: field.velocity,
       frameInfo,
       setDay: (time) => game2.dayCycle.time = time,
       Body,
       sim: (dt) => stepPhysics(game2, dt)
     };
   }
+
+  // src/game-loop.js
+  var MAX_FRAME_SECONDS = 0.05;
+  var MIN_FRAME_SECONDS = 1e-3;
+  var SECONDS_BETWEEN_SAVES = 12;
+  var SECONDS_BETWEEN_STATUS = 0.3;
+  var PLAYING_LOAD_BUDGET = 6;
+  var MENU_LOAD_BUDGET = 12;
+  var GameLoop = class {
+    /** Quadros por segundo, em média. */
+    fps = 60;
+    #lastFrame = 0;
+    #sinceSave = 0;
+    #untilStatus = 0;
+    /** `ui` junta as partes da tela que mudam a cada quadro. */
+    constructor({ game: game2, screens: screens2, saveGame: saveGame2, chunkLoader: chunkLoader2, renderer: renderer2, music, ui }) {
+      this.game = game2;
+      this.screens = screens2;
+      this.saveGame = saveGame2;
+      this.chunkLoader = chunkLoader2;
+      this.renderer = renderer2;
+      this.music = music;
+      this.ui = ui;
+    }
+    /** Começa; o navegador chama `#frame` cada vez que a tela pode ser redesenhada. */
+    start() {
+      this.#lastFrame = performance.now();
+      requestAnimationFrame(this.#frame);
+    }
+    /** Um quadro. */
+    #frame = (now) => {
+      requestAnimationFrame(this.#frame);
+      const elapsed = Math.min((now - this.#lastFrame) / 1e3, MAX_FRAME_SECONDS);
+      const dt = elapsed <= 0 ? MIN_FRAME_SECONDS : elapsed;
+      this.#lastFrame = now;
+      this.fps += (1 / dt - this.fps) * 0.05;
+      const { isPlaying } = this.screens;
+      this.chunkLoader.update(this.game.player, isPlaying ? PLAYING_LOAD_BUDGET : MENU_LOAD_BUDGET);
+      if (isPlaying) this.#play(dt);
+      else this.#wait(dt);
+      this.renderer.render(dt, this.screens.isPlaying);
+      this.ui.effects.showWater(this.renderer.isUnderwater);
+    };
+    /** Avança a partida e atualiza a tela. */
+    #play(dt) {
+      const { game: game2, ui } = this;
+      stepGame(game2, dt);
+      ui.bossBar.update(game2);
+      this.music.update(game2.dayCycle.daylight);
+      game2.spawner.step(dt);
+      this.#saveSometimes(dt);
+      this.#updateStatus(dt);
+      ui.miningRing.update(game2);
+    }
+    /** Grava de tempos em tempos, mas nunca com blocos no ar. */
+    #saveSometimes(dt) {
+      this.#sinceSave += dt;
+      if (this.#sinceSave <= SECONDS_BETWEEN_SAVES || !this.game.fallingBlocks.isIdle) return;
+      this.#sinceSave = 0;
+      if (this.saveGame.isDirty) this.saveGame.store(this.game);
+    }
+    /** Textos e objetivos não precisam mudar a cada quadro. */
+    #updateStatus(dt) {
+      this.#untilStatus -= dt;
+      if (this.#untilStatus >= 0) return;
+      this.#untilStatus = SECONDS_BETWEEN_STATUS;
+      this.ui.infoPanel.update(this.game, this.fps);
+      this.ui.hud.drawStats();
+      this.game.goals.update();
+    }
+    /** Jogo parado: menu ou mochila. */
+    #wait(dt) {
+      stepIdle(this.game, dt);
+      if (this.saveGame.isFirstVisit) lookAround(this.game, dt);
+    }
+  };
 
   // src/core/events.js
   var Events = class {
@@ -2233,12 +2532,12 @@ h3 {
     }
     /** Avança todos os corpos. Vai de trás para a frente porque alguns saem da lista no caminho. */
     step(dt) {
-      const { bodies: bodies2 } = this;
-      for (let i = bodies2.length - 1; i >= 0; i--) {
-        const body = bodies2[i];
+      const { bodies } = this;
+      for (let i = bodies.length - 1; i >= 0; i--) {
+        const body = bodies[i];
         if (body.isCreature) {
           if (body.health <= 0) {
-            bodies2.splice(i, 1);
+            bodies.splice(i, 1);
             this.#die(body);
             continue;
           }
@@ -2247,24 +2546,24 @@ h3 {
         }
         this.softBodies.step(body, dt, this.player);
         if (this.#isLost(body)) {
-          bodies2.splice(i, 1);
+          bodies.splice(i, 1);
           continue;
         }
         if (body.fuse > 0 && this.#burnFuse(body, dt)) {
-          bodies2.splice(i, 1);
+          bodies.splice(i, 1);
           const [x, y, z] = body.center;
           this.events.emit("fuse:ended", { x, y, z });
           continue;
         }
         if (this.#canBeCollected(body)) {
           if (this.#collect(body, dt)) {
-            bodies2.splice(i, 1);
+            bodies.splice(i, 1);
             continue;
           }
         } else if (body.kind !== DROP && !body.isHeld && this.player.clingingFoe !== body) {
           this.#touchPlayer(body, dt);
         }
-        for (let other = 0; other < i; other++) pushApart(body, bodies2[other], dt);
+        for (let other = 0; other < i; other++) pushApart(body, bodies[other], dt);
       }
     }
     /** Um corpo que caiu do mundo, ficou longe ou velho demais deve sumir. */
@@ -2286,8 +2585,8 @@ h3 {
     }
     /** Distância entre um corpo e a barriga do jogador, com o caminho até ele. */
     #pathToPlayer({ center }) {
-      const { player: player2 } = this;
-      const path = [player2.x - center[0], player2.y + 0.9 - center[1], player2.z - center[2]];
+      const { player } = this;
+      const path = [player.x - center[0], player.y + 0.9 - center[1], player.z - center[2]];
       return { path, distance: Math.hypot(...path) };
     }
     /** Diz se o jogador está perto o bastante para puxar este item ou bloco. */
@@ -2313,34 +2612,34 @@ h3 {
     }
     /** O jogador encostou: quica se veio de cima, ou os dois se empurram. */
     #touchPlayer(body, dt) {
-      const { player: player2 } = this;
+      const { player } = this;
       const { center, size } = body;
-      const dx = center[0] - player2.x;
-      const dz = center[2] - player2.z;
+      const dx = center[0] - player.x;
+      const dz = center[2] - player.z;
       const distance = Math.hypot(dx, dz);
       const reach = size * 0.5 + 0.32;
-      const isSameHeight = player2.y < center[1] + size * 0.62 && player2.y + 1.7 > center[1] - size * 0.5;
+      const isSameHeight = player.y < center[1] + size * 0.62 && player.y + 1.7 > center[1] - size * 0.5;
       if (distance >= reach || !isSameHeight) return;
-      if (!this.ragdoll.isActive && player2.vy < -1.5 && player2.y > center[1]) {
+      if (!this.ragdoll.isActive && player.vy < -1.5 && player.y > center[1]) {
         this.#bouncePlayer(body);
         return;
       }
       const push = (reach - distance) * (body.isFoe ? 30 : 70) * dt / (distance + 0.01);
       body.push(dx * push, 0, dz * push);
       if (this.ragdoll.isActive) return;
-      player2.vx -= dx * push * 0.4;
-      player2.vz -= dz * push * 0.4;
+      player.vx -= dx * push * 0.4;
+      player.vz -= dz * push * 0.4;
     }
     /** O jogador caiu em cima: sobe de novo, e inimigos se machucam. */
     #bouncePlayer(body) {
-      const { player: player2, survival: survival2 } = this;
-      player2.vy = clamp(-player2.vy * 0.85, 8.5, 20);
-      player2.isOnGround = false;
+      const { player, survival } = this;
+      player.vy = clamp(-player.vy * 0.85, 8.5, 20);
+      player.isOnGround = false;
       body.pushTop(-11);
       this.events.emit("player:bounced");
       if (!body.isFoe) return;
       body.health -= body.state === DIZZY ? 6 : 3;
-      survival2.safeFor = Math.max(survival2.safeFor, 0.4);
+      survival.safeFor = Math.max(survival.safeFor, 0.4);
     }
     /** Uma criatura foi derrotada: vira respingos e deixa itens. */
     #die(creature) {
@@ -2464,19 +2763,19 @@ h3 {
     }
     /** Empurra, machuca e, de perto, amolece o jogador. */
     #pushPlayer(x, y, z) {
-      const { player: player2, ragdoll: ragdoll2 } = this;
-      const [dx, dy, dz] = [player2.x - x, player2.y + 0.9 - y, player2.z - z];
+      const { player, ragdoll } = this;
+      const [dx, dy, dz] = [player.x - x, player.y + 0.9 - y, player.z - z];
       const distance = Math.hypot(dx, dy, dz);
       if (distance >= PLAYER_REACH) return;
       this.survival.hurt((6.5 - distance) * 2.6);
       const push = (PLAYER_REACH - distance) * 2.6 / (distance + 0.4);
-      player2.vx += dx * push;
-      player2.vy += dy * push + (PLAYER_REACH - distance) * 1.1;
-      player2.vz += dz * push;
+      player.vx += dx * push;
+      player.vy += dy * push + (PLAYER_REACH - distance) * 1.1;
+      player.vz += dz * push;
       if (distance >= 6.5) return;
-      if (ragdoll2.isActive)
+      if (ragdoll.isActive)
         this.limbs.push(dx * push, dy * push + (PLAYER_REACH - distance), dz * push);
-      else ragdoll2.start(2.6);
+      else ragdoll.start(2.6);
     }
   };
 
@@ -2485,14 +2784,14 @@ h3 {
   var isInColumn = (column, x, z, margin) => x > column.x - margin && x < column.x + 1 + margin && z > column.z - margin && z < column.z + 1 + margin;
   var FallingHits = class {
     /** Junta quem pode ser atingido. Avisa `player:crushed` e `blocks:landed` `{ column }`. */
-    constructor({ player: player2, limbs: limbs2, ragdoll: ragdoll2, survival: survival2, entities: entities2, world: world2, field: field2, particles, events: events2 }) {
-      this.player = player2;
-      this.limbs = limbs2;
-      this.ragdoll = ragdoll2;
-      this.survival = survival2;
-      this.entities = entities2;
+    constructor({ player, limbs, ragdoll, survival, entities, world: world2, field, particles, events: events2 }) {
+      this.player = player;
+      this.limbs = limbs;
+      this.ragdoll = ragdoll;
+      this.survival = survival;
+      this.entities = entities;
       this.world = world2;
-      this.field = field2;
+      this.field = field;
       this.particles = particles;
       this.events = events2;
     }
@@ -2500,9 +2799,9 @@ h3 {
     strike(column) {
       if (column.hasHit || column.speed < HARMLESS_SPEED) return;
       const isLeaf = column.ids[0] === LEAF;
-      const { player: player2 } = this;
-      const isOverPlayer = column.y < player2.y + HEIGHT && column.y > player2.y + 0.7;
-      if (isOverPlayer && isInColumn(column, player2.x, player2.z, HALF_WIDTH)) {
+      const { player } = this;
+      const isOverPlayer = column.y < player.y + HEIGHT && column.y > player.y + 0.7;
+      if (isOverPlayer && isInColumn(column, player.x, player.z, HALF_WIDTH)) {
         column.hasHit = true;
         this.#crushPlayer(column, isLeaf);
       }
@@ -2581,23 +2880,23 @@ h3 {
     }
     /** Põe o jogador em cima dos blocos, se for perto, ou ao lado deles. */
     #freePlayer(column, bottom, top) {
-      const { player: player2 } = this;
-      const isInside = isInColumn(column, player2.x, player2.z, HALF_WIDTH) && player2.y < top && player2.y + HEIGHT > bottom;
+      const { player } = this;
+      const isInside = isInColumn(column, player.x, player.z, HALF_WIDTH) && player.y < top && player.y + HEIGHT > bottom;
       if (!isInside) return;
-      if (top - player2.y < 0.9 && !player2.collidesAt(player2.x, top + 1e-3, player2.z)) {
-        player2.y = top + 1e-3;
-        player2.vy = Math.max(player2.vy, 0);
+      if (top - player.y < 0.9 && !player.collidesAt(player.x, top + 1e-3, player.z)) {
+        player.y = top + 1e-3;
+        player.vy = Math.max(player.vy, 0);
         return;
       }
       for (let distance = 0.35; distance < 2.2; distance += 0.3) {
         for (let turn = 0; turn < 8; turn++) {
           for (const up of [0, 0.5, 1.01]) {
-            const x = player2.x + Math.cos(turn * 0.785) * distance;
-            const z = player2.z + Math.sin(turn * 0.785) * distance;
-            if (player2.collidesAt(x, player2.y + up, z)) continue;
-            player2.x = x;
-            player2.y += up;
-            player2.z = z;
+            const x = player.x + Math.cos(turn * 0.785) * distance;
+            const z = player.z + Math.sin(turn * 0.785) * distance;
+            if (player.collidesAt(x, player.y + up, z)) continue;
+            player.x = x;
+            player.y += up;
+            player.z = z;
             return;
           }
         }
@@ -2654,11 +2953,11 @@ h3 {
     }
     /** Como um inimigo vê o jogador agora. */
     #look(foe) {
-      const { player: player2, survival: survival2 } = this;
-      const dx = player2.x - foe.center[0];
-      const dz = player2.z - foe.center[2];
+      const { player, survival } = this;
+      const dx = player.x - foe.center[0];
+      const dz = player.z - foe.center[2];
       const distance = Math.hypot(dx, dz);
-      const canAttack = survival2.canBeAttacked;
+      const canAttack = survival.canBeAttacked;
       return {
         ...{ dx, dz, distance, canAttack },
         angle: Math.atan2(dx, dz),
@@ -2668,9 +2967,9 @@ h3 {
     }
     /** Diz se não há blocos entre um inimigo e o jogador. */
     canSeePlayer(foe, maxDistance) {
-      const { player: player2 } = this;
+      const { player } = this;
       const eye = [foe.center[0], foe.center[1] + foe.size * 0.3, foe.center[2]];
-      const toPlayer = [player2.x - eye[0], player2.y + 1.1 - eye[1], player2.z - eye[2]];
+      const toPlayer = [player.x - eye[0], player.y + 1.1 - eye[1], player.z - eye[2]];
       const distance = Math.hypot(...toPlayer) || 1;
       const direction = toPlayer.map((value) => value / distance);
       return !castRay(this.world, eye, direction, Math.min(distance, maxDistance) - 0.3);
@@ -2717,8 +3016,8 @@ h3 {
     }
     /** Diz se o corpo encosta no jogador. */
     #isTouching(foe, distance) {
-      const { player: player2 } = this;
-      return distance < foe.size * 0.5 + 0.62 && player2.y < foe.center[1] + foe.size * 0.45 && player2.y + 1.6 > foe.center[1] - foe.size * 0.5;
+      const { player } = this;
+      return distance < foe.size * 0.5 + 0.62 && player.y < foe.center[1] + foe.size * 0.45 && player.y + 1.6 > foe.center[1] - foe.size * 0.5;
     }
     /** Machuca e empurra o jogador que encostou. */
     hurtByTouch = (foe, { dx, dz, distance }) => {
@@ -2730,10 +3029,10 @@ h3 {
       shakeOff(this);
     }
     /** Esquece o Grudento agarrado se ele sumiu, ou se já não pode atacar. */
-    forgetLostFoe(bodies2) {
-      const { player: player2, survival: survival2 } = this;
-      if (!player2.clingingFoe) return;
-      if (!bodies2.includes(player2.clingingFoe) || !survival2.canBeAttacked) player2.clingingFoe = null;
+    forgetLostFoe(bodies) {
+      const { player, survival } = this;
+      if (!player.clingingFoe) return;
+      if (!bodies.includes(player.clingingFoe) || !survival.canBeAttacked) player.clingingFoe = null;
     }
   };
 
@@ -2745,23 +3044,23 @@ h3 {
   var BOSS_CHANCE = 0.05;
   var CAVE_ODDS = { spike: 3, roll: 3, stick: 3, spit: 0, later: { spit: 2 } };
   var OUTSIDE_ODDS = { spike: 4, stick: 2, moth: 3, spit: 0, roll: 0, later: { spit: 3, roll: 2 } };
-  function chooseColumn(player2, nearest, farthest) {
+  function chooseColumn(player, nearest, farthest) {
     const angle = random(6.28);
     const distance = random(nearest, farthest);
     return [
-      Math.floor(player2.x + Math.cos(angle) * distance),
-      Math.floor(player2.z + Math.sin(angle) * distance)
+      Math.floor(player.x + Math.cos(angle) * distance),
+      Math.floor(player.z + Math.sin(angle) * distance)
     ];
   }
   var Spawner = class {
     #waitFor = 0;
     /** Usa o dia e a luz para saber onde é escuro. */
-    constructor({ player: player2, survival: survival2, entities: entities2, world: world2, dayCycle: dayCycle2 }) {
-      this.player = player2;
-      this.survival = survival2;
-      this.entities = entities2;
+    constructor({ player, survival, entities, world: world2, dayCycle }) {
+      this.player = player;
+      this.survival = survival;
+      this.entities = entities;
       this.world = world2;
-      this.dayCycle = dayCycle2;
+      this.dayCycle = dayCycle;
     }
     /** De tempos em tempos tenta criar uma criatura mansa e, às vezes, um inimigo. */
     step(dt) {
@@ -2792,10 +3091,10 @@ h3 {
       if (this.dayCycle.survivedNight) Object.assign(odds, later);
       let total = 0;
       for (const key in odds) total += odds[key];
-      let pick2 = random(total);
+      let pick = random(total);
       for (const key in odds) {
-        pick2 -= odds[key];
-        if (pick2 < 0) return SPECIES[key];
+        pick -= odds[key];
+        if (pick < 0) return SPECIES[key];
       }
       return SPECIES.spike;
     }
@@ -2804,10 +3103,10 @@ h3 {
       if (!this.survival.canBeAttacked) return;
       const foes = this.entities.bodies.filter((body) => body.isFoe);
       if (foes.length >= MAX_FOES) return;
-      const { player: player2, world: world2 } = this;
-      const [x, z] = chooseColumn(player2, 13, 28);
-      const highest = Math.min(WORLD_HEIGHT - 6, Math.floor(player2.y) + 9);
-      for (let y = highest; y > Math.max(1, player2.y - 9); y--) {
+      const { player, world: world2 } = this;
+      const [x, z] = chooseColumn(player, 13, 28);
+      const highest = Math.min(WORLD_HEIGHT - 6, Math.floor(player.y) + 9);
+      for (let y = highest; y > Math.max(1, player.y - 9); y--) {
         if (!world2.isSolid(x, y, z)) continue;
         if (world2.getBlock(x, y + 1, z) !== AIR || world2.getBlock(x, y + 2, z) !== AIR) continue;
         const [sky, glow] = world2.lightAt(x + 0.5, y + 1.2, z + 0.5);
@@ -2949,9 +3248,9 @@ h3 {
     size = BAG_SIZE;
     cells = [];
     /** Tira itens do inventário e devolve para ele. */
-    constructor(inventory2, options2, events2) {
-      this.inventory = inventory2;
-      this.options = options2;
+    constructor(inventory, options, events2) {
+      this.inventory = inventory;
+      this.options = options;
       this.events = events2;
     }
     /** Está usando a grade grande, da bancada. */
@@ -3062,8 +3361,8 @@ h3 {
     /** Lugar escolhido na barra rápida. */
     selected = 0;
     /** Usa as opções para saber se o modo livre está ligado. */
-    constructor(options2, events2) {
-      this.options = options2;
+    constructor(options, events2) {
+      this.options = options;
       this.events = events2;
     }
     /** Volta aos itens de quem está começando. */
@@ -3169,10 +3468,10 @@ h3 {
     #awakeFor = 0;
     #columns = new Int32Array(WIDTH);
     /** Usa o mundo para saber onde há blocos, e as opções para saber a moleza. */
-    constructor(world2, options2, clock2) {
+    constructor(world2, options, clock) {
       this.world = world2;
-      this.options = options2;
-      this.clock = clock2;
+      this.options = options;
+      this.clock = clock;
     }
     /** O campo se mexeu há pouco tempo. */
     get isAwake() {
@@ -3499,9 +3798,9 @@ h3 {
   var PointCollision = class {
     #impacts = 0;
     /** Usa o mundo para achar os blocos e o campo de gelatina para fazê-los balançar. */
-    constructor(world2, field2) {
+    constructor(world2, field) {
       this.world = world2;
-      this.field = field2;
+      this.field = field;
     }
     /** Começa um novo passo da física. */
     startStep() {
@@ -3562,15 +3861,15 @@ h3 {
   var PRESS_DISTANCE = 18;
   var SoftBodyPhysics = class {
     /** Avisa `body:landed` `{ body }` quando um corpo cai no chão com força. */
-    constructor({ world: world2, field: field2, collision, options: options2, events: events2 }) {
+    constructor({ world: world2, field, collision, options, events: events2 }) {
       this.world = world2;
-      this.field = field2;
+      this.field = field;
       this.collision = collision;
-      this.options = options2;
+      this.options = options;
       this.events = events2;
     }
     /** Avança um corpo. `player` só serve para não balançar o chão longe de quem vê. */
-    step(body, dt, player2) {
+    step(body, dt, player) {
       body.age += dt;
       measure(body);
       findRotation(body);
@@ -3583,7 +3882,7 @@ h3 {
         }
         body.groundTime = GROUND_SECONDS;
       } else body.groundTime -= dt;
-      this.#followGround(body, dt, player2);
+      this.#followGround(body, dt, player);
     }
     /** Puxa cada canto para a forma de repouso, aplica o peso e move. */
     #moveCorners(body, dt) {
@@ -3600,10 +3899,10 @@ h3 {
         }
         if (!body.floats) V[i + 1] -= (inWater ? -7 : GRAVITY) * dt;
         if (inWater) {
-          const drag2 = Math.exp(-2.5 * dt);
-          V[i] *= drag2;
-          V[i + 1] *= drag2;
-          V[i + 2] *= drag2;
+          const drag = Math.exp(-2.5 * dt);
+          V[i] *= drag;
+          V[i + 1] *= drag;
+          V[i + 2] *= drag;
         }
         for (let axis = 0; axis < 3; axis++) {
           V[i + axis] = clamp(V[i + axis], -MAX_SPEED, MAX_SPEED);
@@ -3613,14 +3912,14 @@ h3 {
       return hits;
     }
     /** O corpo balança junto com o chão e também pesa sobre ele. */
-    #followGround(body, dt, player2) {
+    #followGround(body, dt, player) {
       const { center, size, wobbleOffset } = body;
       const feet = center[1] - size * 0.5;
       const target = body.isOnGround ? this.field.offsetAt(center[0], feet, center[2]) : [0, 0, 0];
       for (let axis = 0; axis < 3; axis++) {
         wobbleOffset[axis] += (target[axis] - wobbleOffset[axis]) * Math.min(1, 18 * dt);
       }
-      if (body.isOnGround && isNear(center, player2, PRESS_DISTANCE)) {
+      if (body.isOnGround && isNear(center, player, PRESS_DISTANCE)) {
         this.field.push([center[0], feet, center[2]], [0, -7 * size * dt, 0], 1.3);
       }
     }
@@ -3686,10 +3985,10 @@ h3 {
     /** Corpo solto na mira, ou `null`. */
     body = null;
     /** Usa o olhar do jogador; amolecido, ele não mira nada. */
-    constructor({ player: player2, ragdoll: ragdoll2, entities: entities2, world: world2 }) {
-      this.player = player2;
-      this.ragdoll = ragdoll2;
-      this.entities = entities2;
+    constructor({ player, ragdoll, entities, world: world2 }) {
+      this.player = player;
+      this.ragdoll = ragdoll;
+      this.entities = entities;
       this.world = world2;
     }
     /** Procura de novo. */
@@ -3730,23 +4029,23 @@ h3 {
     #lastYaw = 0;
     #lastPitch = 0;
     /** As opções dizem quanto o braço é mole. */
-    constructor(player2, options2) {
-      this.player = player2;
-      this.options = options2;
+    constructor(player, options) {
+      this.player = player;
+      this.options = options;
     }
     /** Avança a mola. */
     step(dt) {
-      const { player: player2, offset } = this;
+      const { player, offset } = this;
       const velocity = this.#velocity;
-      const turned = player2.yaw - this.#lastYaw;
-      const tilted = player2.pitch - this.#lastPitch;
-      this.#lastYaw = player2.yaw;
-      this.#lastPitch = player2.pitch;
-      const walk = clamp(player2.walkSpeed / 5, 0, 1.4);
+      const turned = player.yaw - this.#lastYaw;
+      const tilted = player.pitch - this.#lastPitch;
+      this.#lastYaw = player.yaw;
+      this.#lastPitch = player.pitch;
+      const walk = clamp(player.walkSpeed / 5, 0, 1.4);
       velocity[0] += turned * 2.6;
-      velocity[1] -= tilted * 2.6 + player2.vy * dt * 0.35;
-      velocity[1] += Math.sin(player2.stride * 2) * walk * dt * 4;
-      velocity[0] += Math.cos(player2.stride) * walk * dt * 3;
+      velocity[1] -= tilted * 2.6 + player.vy * dt * 0.35;
+      velocity[1] += Math.sin(player.stride * 2) * walk * dt * 4;
+      velocity[0] += Math.cos(player.stride) * walk * dt * 3;
       for (let axis = 0; axis < 3; axis++) {
         velocity[axis] += (-offset[axis] * 170 / this.options.softness - velocity[axis] * 7) * dt;
         offset[axis] = clamp(offset[axis] + velocity[axis] * dt, -MAX_SWAY, MAX_SWAY);
@@ -3792,20 +4091,20 @@ h3 {
     }
     /** Avança o que as mãos estão fazendo. */
     step(dt) {
-      const { player: player2, aim, mining, input: input2 } = this;
+      const { player, aim, mining, input } = this;
       aim.update();
-      player2.armSwing = Math.max(0, player2.armSwing - dt * 4.2);
+      player.armSwing = Math.max(0, player.armSwing - dt * 4.2);
       this.#nextBlock -= dt;
       this.#nextHit -= dt;
       if (this.ragdoll.isActive) {
         mining.stop();
         return;
       }
-      const direction = player2.lookDirection;
-      if (input2.leftButton && aim.body && this.#nextHit <= 0) this.#hit(aim.body, direction);
-      if (input2.leftButton && aim.block) mining.dig(aim.block, dt);
+      const direction = player.lookDirection;
+      if (input.leftButton && aim.body && this.#nextHit <= 0) this.#hit(aim.body, direction);
+      if (input.leftButton && aim.block) mining.dig(aim.block, dt);
       else mining.stop();
-      const canRepeat = input2.rightButton && this.#nextBlock <= 0 && !this.held;
+      const canRepeat = input.rightButton && this.#nextBlock <= 0 && !this.held;
       if (canRepeat && aim.block && aim.block.id !== BARREL) this.use();
       if (this.held) this.#carry(direction, dt);
     }
@@ -3882,43 +4181,43 @@ h3 {
     }
     /** Coloca o bloco da mão ao lado do bloco na mira. */
     #place({ block, normal }) {
-      const { inventory: inventory2, world: world2 } = this;
-      const id = inventory2.selectedItem;
+      const { inventory, world: world2 } = this;
+      const id = inventory.selectedItem;
       if (!isBlock(id)) return;
       const [x, y, z] = block.map((value, axis) => value + normal[axis]);
       if (y >= WORLD_HEIGHT || SOLID[world2.getBlock(x, y, z)]) return;
       if (this.#isOut(id) || this.#overlapsPlayer(x, y, z)) return;
       world2.setBlock(x, y, z, id);
-      inventory2.consume(id);
+      inventory.consume(id);
       this.player.armSwing = 1;
       this.field.squeezeBlock(x, y, z);
       this.field.push([x + 0.5, y + 0.5, z + 0.5], [0, 0, 0], 2.6, 2.2);
       this.events.emit("block:placed");
-      inventory2.refresh();
+      inventory.refresh();
     }
     /** Diz se um bloco ficaria dentro do jogador. */
     #overlapsPlayer(x, y, z) {
-      const { player: player2 } = this;
-      return x + 1 > player2.x - HALF_WIDTH && x < player2.x + HALF_WIDTH && z + 1 > player2.z - HALF_WIDTH && z < player2.z + HALF_WIDTH && y + 1 > player2.y && y < player2.y + HEIGHT;
+      const { player } = this;
+      return x + 1 > player.x - HALF_WIDTH && x < player.x + HALF_WIDTH && z + 1 > player.z - HALF_WIDTH && z < player.z + HALF_WIDTH && y + 1 > player.y && y < player.y + HEIGHT;
     }
     /** Joga o bloco da mão para a frente. */
     throwBlock() {
-      const { player: player2, inventory: inventory2 } = this;
+      const { player, inventory } = this;
       if (this.ragdoll.isActive) return;
-      const id = inventory2.selectedItem;
+      const id = inventory.selectedItem;
       if (!isBlock(id) || this.#isOut(id)) return;
-      inventory2.consume(id);
-      inventory2.refresh();
-      const direction = player2.lookDirection;
-      const start = [player2.x, player2.y + EYE_HEIGHT - 0.15, player2.z];
+      inventory.consume(id);
+      inventory.refresh();
+      const direction = player.lookDirection;
+      const start = [player.x, player.y + EYE_HEIGHT - 0.15, player.z];
       const obstacle = castRay(this.world, start, direction, 1.1);
       const distance = obstacle ? Math.max(0, obstacle.distance - 0.5) : 0.9;
       const place = start.map((value, axis) => value + direction[axis] * distance);
       const block = new LooseBlock(...place, 0.7, id);
       block.kick(
-        player2.vx + direction[0] * THROW_SPEED,
-        player2.vy * 0.5 + direction[1] * THROW_SPEED + 2.5,
-        player2.vz + direction[2] * THROW_SPEED,
+        player.vx + direction[0] * THROW_SPEED,
+        player.vy * 0.5 + direction[1] * THROW_SPEED + 2.5,
+        player.vz + direction[2] * THROW_SPEED,
         1.6
       );
       if (id === BARREL) {
@@ -3926,19 +4225,19 @@ h3 {
         this.events.emit("fuse:lit");
       }
       this.entities.add(block);
-      player2.armSwing = 1;
+      player.armSwing = 1;
       this.events.emit("block:thrown");
     }
     /** Leva o corpo agarrado para a frente do jogador; solta se o botão soltar ou se ele escapar. */
     #carry(direction, dt) {
-      const { player: player2, held: body } = this;
+      const { player, held: body } = this;
       const canHold = this.input.rightButton && this.entities.has(body);
-      if (!canHold || !isNear(body.center, player2, ESCAPE_DISTANCE)) {
+      if (!canHold || !isNear(body.center, player, ESCAPE_DISTANCE)) {
         body.isHeld = false;
         this.held = null;
         return;
       }
-      const { eyes } = player2;
+      const { eyes } = player;
       const place = eyes.map((value, axis) => value + direction[axis] * HOLD_DISTANCE);
       for (let i = 0; i < CORNERS; i++) {
         const pull = isTopCorner(i) ? 1.5 : 0.5;
@@ -4022,9 +4321,9 @@ h3 {
     velocities = new Float32Array(POINT_COUNT * 3);
     #target = [0, 0, 0];
     /** Segue o jogador; as opções dizem quanto os braços e as pernas são moles. */
-    constructor(player2, options2) {
-      this.player = player2;
-      this.options = options2;
+    constructor(player, options) {
+      this.player = player;
+      this.options = options;
     }
     /** Posição de um ponto. */
     at(point) {
@@ -4041,28 +4340,28 @@ h3 {
     }
     /** Calcula onde um ponto deveria estar agora. */
     #findTarget(point) {
-      const { player: player2 } = this;
-      const { right, forward } = player2.sides;
-      const amount = clamp(player2.walkSpeed / 5, 0, 1.3);
+      const { player } = this;
+      const { right, forward } = player.sides;
+      const amount = clamp(player.walkSpeed / 5, 0, 1.3);
       const [x, restUp, restAhead] = REST_POSE[point];
-      const [walkUp, walkAhead] = walkOffset(point, player2.stride, amount);
+      const [walkUp, walkAhead] = walkOffset(point, player.stride, amount);
       let up = restUp + walkUp;
       let ahead = restAhead + walkAhead;
       const isHand = point === POINT.LEFT_HAND || point === POINT.RIGHT_HAND;
-      if (isHand && !player2.isOnGround && !player2.isInWater) {
-        up += clamp(-player2.vy * 0.05, -0.1, 0.6);
+      if (isHand && !player.isOnGround && !player.isInWater) {
+        up += clamp(-player.vy * 0.05, -0.1, 0.6);
       }
-      if ((point === POINT.RIGHT_HAND || point === POINT.RIGHT_ELBOW) && player2.armSwing > 0) {
-        const hit = Math.sin(player2.armSwing * Math.PI);
+      if ((point === POINT.RIGHT_HAND || point === POINT.RIGHT_ELBOW) && player.armSwing > 0) {
+        const hit = Math.sin(player.armSwing * Math.PI);
         ahead += hit * (point === POINT.RIGHT_HAND ? 0.55 : 0.25);
         up += hit * (point === POINT.RIGHT_HAND ? 0.45 : 0.15);
       }
       const isUpperBody = point <= POINT.CHEST || point === POINT.LEFT_SHOULDER || point === POINT.RIGHT_SHOULDER;
-      if (isUpperBody) up += Math.abs(Math.cos(player2.stride)) * 0.04 * amount;
-      const { groundOffset } = player2;
-      this.#target[0] = player2.x + groundOffset[0] + right[0] * x + forward[0] * ahead;
-      this.#target[1] = player2.y + groundOffset[1] + up;
-      this.#target[2] = player2.z + groundOffset[2] + right[2] * x + forward[2] * ahead;
+      if (isUpperBody) up += Math.abs(Math.cos(player.stride)) * 0.04 * amount;
+      const { groundOffset } = player;
+      this.#target[0] = player.x + groundOffset[0] + right[0] * x + forward[0] * ahead;
+      this.#target[1] = player.y + groundOffset[1] + up;
+      this.#target[2] = player.z + groundOffset[2] + right[2] * x + forward[2] * ahead;
       return this.#target;
     }
     /** Põe o corpo inteiro na pose, parado, sem esperar a mola. */
@@ -4077,8 +4376,8 @@ h3 {
     }
     /** Puxa cada ponto para a pose, como se houvesse uma mola. */
     step(dt) {
-      const { player: player2, positions, velocities } = this;
-      const playerVelocity = [player2.vx, player2.vy, player2.vz];
+      const { player, positions, velocities } = this;
+      const playerVelocity = [player.vx, player.vy, player.vz];
       for (let point = 0; point < POINT_COUNT; point++) {
         const target = this.#findTarget(point);
         const stiffness = isTrunk(point) ? 900 : 420 / this.options.softness;
@@ -4103,14 +4402,14 @@ h3 {
     progress = 0;
     #blockName = "";
     /** Usa a ferramenta na mão e solta itens no mundo. */
-    constructor({ player: player2, inventory: inventory2, entities: entities2, world: world2, field: field2, particles, options: options2, events: events2 }) {
-      this.player = player2;
-      this.inventory = inventory2;
-      this.entities = entities2;
+    constructor({ player, inventory, entities, world: world2, field, particles, options, events: events2 }) {
+      this.player = player;
+      this.inventory = inventory;
+      this.entities = entities;
       this.world = world2;
-      this.field = field2;
+      this.field = field;
       this.particles = particles;
-      this.options = options2;
+      this.options = options;
       this.events = events2;
     }
     /** Para de quebrar e perde o que já tinha feito. */
@@ -4128,7 +4427,7 @@ h3 {
     }
     /** Continua quebrando o bloco que está na mira. */
     dig(target, dt) {
-      const { player: player2, field: field2 } = this;
+      const { player, field } = this;
       const { block, normal, id } = target;
       const name = block.join();
       if (name !== this.#blockName) {
@@ -4137,34 +4436,34 @@ h3 {
       }
       this.progress += dt / ITEMS[id].hardness * this.#speedFor(id);
       const center = block.map((value) => value + 0.5);
-      if (player2.armSwing <= 0) {
-        player2.armSwing = 1;
+      if (player.armSwing <= 0) {
+        player.armSwing = 1;
         const surface = center.map((value, axis) => value + normal[axis] * 0.5);
-        field2.push(
+        field.push(
           surface,
           normal.map((value) => -value * 4),
           1.5
         );
         this.events.emit("block:scraped");
       }
-      field2.push(center, [0, 0, 0], 1.3, -26 * dt * Math.min(this.progress, 1));
+      field.push(center, [0, 0, 0], 1.3, -26 * dt * Math.min(this.progress, 1));
       if (this.progress < 1) return;
       this.progress = 0;
       this.#breakBlock(block, id);
     }
     /** Tira o bloco do mundo e solta o item, se a ferramenta servir. */
     #breakBlock([blockX, blockY, blockZ], id) {
-      const { inventory: inventory2, options: options2 } = this;
+      const { inventory, options } = this;
       const [x, y, z] = [blockX + 0.5, blockY + 0.5, blockZ + 0.5];
       this.world.setBlock(blockX, blockY, blockZ, AIR);
       this.field.push([x, y, z], [0, 0, 0], 2.4, -5);
       this.events.emit("block:broken");
       this.particles.burst(x, y, z, ITEM_COLORS[id], 9);
-      const tool = inventory2.heldTool;
+      const tool = inventory.heldTool;
       const neededTier = BLOCKS[id].tier || 0;
-      inventory2.wearTool();
+      inventory.wearTool();
       const canCollect = tool && tool.type === PICKAXE && tool.tier >= neededTier;
-      if (!options2.freeMode && neededTier && !canCollect) {
+      if (!options.freeMode && neededTier && !canCollect) {
         const name = pickaxeNameForTier(neededTier);
         this.events.emit("message", `Precisa de uma ${name} (ou melhor) para coletar isso.`);
         return;
@@ -4199,16 +4498,16 @@ h3 {
     }
     return null;
   }
-  function placeAtSpawn(player2, limbs2, world2) {
+  function placeAtSpawn(player, limbs, world2) {
     const place = findSpawnPoint(world2);
     if (place) {
-      [player2.x, player2.y, player2.z] = place;
-      player2.vx = player2.vy = player2.vz = 0;
+      [player.x, player.y, player.z] = place;
+      player.vx = player.vy = player.vz = 0;
     } else {
-      player2.x = player2.z = 0.5;
-      player2.y = world2.topBlockHeight(0, 0) + 2;
+      player.x = player.z = 0.5;
+      player.y = world2.topBlockHeight(0, 0) + 2;
     }
-    limbs2.snap();
+    limbs.snap();
   }
 
   // src/player/movement.js
@@ -4234,214 +4533,214 @@ h3 {
     }
     /** Avança o jogador um passo. */
     step(dt) {
-      const { player: player2, input: input2 } = this;
-      const { forward, sideways } = input2;
+      const { player, input } = this;
+      const { forward, sideways } = input;
       const length = Math.hypot(forward, sideways) || 1;
-      const sin = Math.sin(player2.yaw);
-      const cos = Math.cos(player2.yaw);
+      const sin = Math.sin(player.yaw);
+      const cos = Math.cos(player.yaw);
       const moveX = (-sin * forward + cos * sideways) / length;
       const moveZ = (-cos * forward - sin * sideways) / length;
       if (this.ragdoll.isActive) {
         this.ragdoll.step(dt, moveX, moveZ);
         return;
       }
-      player2.isInWater = this.world.isWaterAt(player2.x, player2.y + 0.7, player2.z);
-      const isCrouching = input2.crouch && !player2.isFlying;
-      player2.crouch += ((isCrouching ? 1 : 0) - player2.crouch) * Math.min(1, 12 * dt);
-      if (!this.options.freeMode) player2.isFlying = false;
+      player.isInWater = this.world.isWaterAt(player.x, player.y + 0.7, player.z);
+      const isCrouching = input.crouch && !player.isFlying;
+      player.crouch += ((isCrouching ? 1 : 0) - player.crouch) * Math.min(1, 12 * dt);
+      if (!this.options.freeMode) player.isFlying = false;
       this.#steer(dt, moveX, moveZ, isCrouching);
       this.#rise(dt, moveX, moveZ);
       this.#jump();
       this.#moveBody(dt, isCrouching);
-      if (player2.isOnGround) this.#pressGround(dt);
+      if (player.isOnGround) this.#pressGround(dt);
       this.#followGround(dt);
-      if (player2.y < BOTTOM_OF_WORLD2) placeAtSpawn(player2, this.limbs, this.world);
+      if (player.y < BOTTOM_OF_WORLD2) placeAtSpawn(player, this.limbs, this.world);
     }
     /** Rapidez que o jogador quer ter agora. */
     #targetSpeed(isCrouching) {
-      const { player: player2, input: input2 } = this;
-      let speed = input2.run ? SPEED.run : SPEED.walk;
+      const { player, input } = this;
+      let speed = input.run ? SPEED.run : SPEED.walk;
       if (isCrouching) speed = SPEED.crouch;
-      if (player2.isFlying) speed = input2.flyFast ? SPEED.flyFast : SPEED.fly;
-      return speed * (player2.isInWater ? 0.6 : 1) * (player2.isSlowed ? 0.55 : 1);
+      if (player.isFlying) speed = input.flyFast ? SPEED.flyFast : SPEED.fly;
+      return speed * (player.isInWater ? 0.6 : 1) * (player.isSlowed ? 0.55 : 1);
     }
     /** Acelera para o lado que as teclas pedem; no ar e na água responde menos. */
     #steer(dt, moveX, moveZ, isCrouching) {
-      const { player: player2, input: input2 } = this;
+      const { player, input } = this;
       const speed = this.#targetSpeed(isCrouching);
-      const isMoving = input2.forward !== 0 || input2.sideways !== 0;
+      const isMoving = input.forward !== 0 || input.sideways !== 0;
       let grip = 3.2;
-      if (player2.isInWater) grip = 5;
-      if (player2.isOnGround || player2.isFlying) grip = 11;
+      if (player.isInWater) grip = 5;
+      if (player.isOnGround || player.isFlying) grip = 11;
       const change = 1 - Math.exp(-grip * dt);
-      const brake = player2.isOnGround || player2.isInWater || isMoving ? 1 : 0.25;
-      player2.vx += (moveX * speed - player2.vx) * change * brake;
-      player2.vz += (moveZ * speed - player2.vz) * change * brake;
+      const brake = player.isOnGround || player.isInWater || isMoving ? 1 : 0.25;
+      player.vx += (moveX * speed - player.vx) * change * brake;
+      player.vz += (moveZ * speed - player.vz) * change * brake;
     }
     /** Cuida da subida e da descida: voo, nado ou queda. */
     #rise(dt, moveX, moveZ) {
-      const { player: player2, input: input2 } = this;
-      if (player2.isFlying) {
-        const direction = (input2.jump ? 1 : 0) - (input2.crouch ? 1 : 0);
-        player2.vy += (direction * 9 - player2.vy) * Math.min(1, 9 * dt);
-      } else if (player2.isInWater) {
-        player2.vy -= 6 * dt;
-        player2.vy *= Math.exp(-2.4 * dt);
-        if (input2.jump) {
-          const isAtShore = player2.collidesAt(
-            player2.x + moveX * 0.35,
-            player2.y,
-            player2.z + moveZ * 0.35
+      const { player, input } = this;
+      if (player.isFlying) {
+        const direction = (input.jump ? 1 : 0) - (input.crouch ? 1 : 0);
+        player.vy += (direction * 9 - player.vy) * Math.min(1, 9 * dt);
+      } else if (player.isInWater) {
+        player.vy -= 6 * dt;
+        player.vy *= Math.exp(-2.4 * dt);
+        if (input.jump) {
+          const isAtShore = player.collidesAt(
+            player.x + moveX * 0.35,
+            player.y,
+            player.z + moveZ * 0.35
           );
-          player2.vy += (isAtShore ? 42 : 19) * dt;
+          player.vy += (isAtShore ? 42 : 19) * dt;
         }
-      } else player2.vy -= GRAVITY * dt;
-      player2.vy = clamp(player2.vy, -42, 30);
+      } else player.vy -= GRAVITY * dt;
+      player.vy = clamp(player.vy, -42, 30);
     }
     /** Pula, se estiver no chão. */
     #jump() {
-      const { player: player2 } = this;
-      if (!this.input.jump || !player2.isOnGround || player2.isInWater || player2.isFlying) return;
-      player2.vy = JUMP_SPEED;
-      player2.isOnGround = false;
-      this.field.push([player2.x, player2.y, player2.z], [0, -3.2, 0], 2.2, 1);
+      const { player } = this;
+      if (!this.input.jump || !player.isOnGround || player.isInWater || player.isFlying) return;
+      player.vy = JUMP_SPEED;
+      player.isOnGround = false;
+      this.field.push([player.x, player.y, player.z], [0, -3.2, 0], 2.2, 1);
       this.events.emit("player:jumped");
     }
     /** Move o corpo em uma direção de cada vez e reage ao que encontrar. */
     #moveBody(dt, isCrouching) {
-      const { player: player2 } = this;
-      const wasOnGround = player2.isOnGround;
-      const fallSpeed = player2.vy;
-      player2.isOnGround = false;
-      if (player2.collidesAt(player2.x, player2.y, player2.z)) {
-        player2.y += 5 * dt;
-        player2.vy = 0;
+      const { player } = this;
+      const wasOnGround = player.isOnGround;
+      const fallSpeed = player.vy;
+      player.isOnGround = false;
+      if (player.collidesAt(player.x, player.y, player.z)) {
+        player.y += 5 * dt;
+        player.vy = 0;
         return;
       }
       const safeEdge = isCrouching && wasOnGround;
-      if (this.#slide("y", player2.vy * dt, safeEdge)) this.#hitFloorOrCeiling(fallSpeed, wasOnGround);
-      const speed = player2.walkSpeed;
-      if (this.#slide("x", player2.vx * dt, safeEdge)) this.#hitWall("x");
-      if (this.#slide("z", player2.vz * dt, safeEdge)) this.#hitWall("z");
-      if (player2.isOnGround) this.#walk(dt, speed);
+      if (this.#slide("y", player.vy * dt, safeEdge)) this.#hitFloorOrCeiling(fallSpeed, wasOnGround);
+      const speed = player.walkSpeed;
+      if (this.#slide("x", player.vx * dt, safeEdge)) this.#hitWall("x");
+      if (this.#slide("z", player.vz * dt, safeEdge)) this.#hitWall("z");
+      if (player.isOnGround) this.#walk(dt, speed);
     }
     /** Move em uma direção; devolve `true` se um bloco impediu. Agachado, não sai da beirada. */
     #slide(axis, distance, safeEdge) {
-      const { player: player2 } = this;
-      const before = player2[axis];
-      player2[axis] += distance;
-      if (!player2.collidesAt(player2.x, player2.y, player2.z)) {
-        if (axis !== "y" && safeEdge && !player2.collidesAt(player2.x, player2.y - 0.25, player2.z)) {
-          player2[axis] = before;
-          player2[VELOCITY_OF[axis]] = 0;
+      const { player } = this;
+      const before = player[axis];
+      player[axis] += distance;
+      if (!player.collidesAt(player.x, player.y, player.z)) {
+        if (axis !== "y" && safeEdge && !player.collidesAt(player.x, player.y - 0.25, player.z)) {
+          player[axis] = before;
+          player[VELOCITY_OF[axis]] = 0;
         }
         return false;
       }
       if (axis !== "y") {
-        player2[axis] = before;
+        player[axis] = before;
         return true;
       }
-      if (distance < 0) player2.y = Math.floor(player2.y) + 1.0005;
-      else player2.y = Math.min(before, Math.floor(player2.y + HEIGHT) - HEIGHT - 1e-3);
-      if (player2.collidesAt(player2.x, player2.y, player2.z)) player2.y = before;
+      if (distance < 0) player.y = Math.floor(player.y) + 1.0005;
+      else player.y = Math.min(before, Math.floor(player.y + HEIGHT) - HEIGHT - 1e-3);
+      if (player.collidesAt(player.x, player.y, player.z)) player.y = before;
       return true;
     }
     /** Pousou no chão ou bateu a cabeça. */
     #hitFloorOrCeiling(verticalSpeed, wasOnGround) {
-      const { player: player2 } = this;
+      const { player } = this;
       if (verticalSpeed < 0) {
-        player2.isOnGround = true;
-        player2.isFlying = false;
+        player.isOnGround = true;
+        player.isFlying = false;
         const floor = this.world.getBlock(
-          Math.floor(player2.x),
-          Math.floor(player2.y - 0.5),
-          Math.floor(player2.z)
+          Math.floor(player.x),
+          Math.floor(player.y - 0.5),
+          Math.floor(player.z)
         );
         this.#land(-verticalSpeed, floor, wasOnGround);
-      } else player2.vy = 0;
+      } else player.vy = 0;
       if (verticalSpeed > 0) {
-        const head = [player2.x, player2.y + HEIGHT, player2.z];
+        const head = [player.x, player.y + HEIGHT, player.z];
         this.field.push(head, [0, verticalSpeed * 0.3, 0], 1.6);
       }
     }
     /** Decide o que acontece ao pousar: quicar, machucar, amolecer ou só pisar. */
     #land(speed, floor, wasOnGround) {
-      const { player: player2, input: input2, field: field2 } = this;
-      const feet = [player2.x, player2.y, player2.z];
+      const { player, input, field } = this;
+      const feet = [player.x, player.y, player.z];
       if (floor === SPRING && speed > 1.5) {
-        player2.vy = input2.jump ? clamp(speed * 1.12, 15, 27) : Math.max(speed * 0.85, 7);
-        player2.isOnGround = false;
+        player.vy = input.jump ? clamp(speed * 1.12, 15, 27) : Math.max(speed * 0.85, 7);
+        player.isOnGround = false;
         this.events.emit("player:bounced");
-        field2.push(feet, [0, -6, 0], 2.6, 2);
+        field.push(feet, [0, -6, 0], 2.6, 2);
         return;
       }
       if (speed > HURT_SPEED) this.survival.hurt((speed - 14.5) * 0.9);
       if (this.ragdoll.isActive) return;
-      if (speed > LIMP_SPEED && !input2.jump) {
-        player2.vy = speed * 0.4;
+      if (speed > LIMP_SPEED && !input.jump) {
+        player.vy = speed * 0.4;
         this.ragdoll.start(2.2);
-        field2.push(feet, [0, -9, 0], 4.5, 5);
+        field.push(feet, [0, -9, 0], 4.5, 5);
         return;
       }
       if (!wasOnGround && speed > 2.5) {
         this.events.emit("player:landed", { strength: clamp(speed / 14, 0.2, 1) });
-        field2.push(feet, [0, -speed * 0.55, 0], 2.2 + speed * 0.08, speed * 0.16);
+        field.push(feet, [0, -speed * 0.55, 0], 2.2 + speed * 0.08, speed * 0.16);
         if (speed > 9) {
           const color = ITEM_COLORS[floor] || [1, 1, 1];
-          this.particles.burst(player2.x, player2.y + 0.1, player2.z, color, 6, 3);
+          this.particles.burst(player.x, player.y + 0.1, player.z, color, 6, 3);
         }
       }
       if (speed > 7.5) {
-        player2.vy = speed * (input2.jump ? 0.55 : 0.36);
-        player2.isOnGround = false;
-        if (input2.jump) player2.vy = Math.max(player2.vy, 8.6);
-      } else player2.vy = 0;
+        player.vy = speed * (input.jump ? 0.55 : 0.36);
+        player.isOnGround = false;
+        if (input.jump) player.vy = Math.max(player.vy, 8.6);
+      } else player.vy = 0;
     }
     /** Bateu de lado: a parede balança e o jogador volta um pouco. */
     #hitWall(axis) {
-      const { player: player2 } = this;
+      const { player } = this;
       const name = VELOCITY_OF[axis];
-      const speed = player2[name];
+      const speed = player[name];
       if (Math.abs(speed) > 3) {
-        const point = [player2.x, player2.y + 0.9, player2.z];
+        const point = [player.x, player.y + 0.9, player.z];
         const force = [0, 0, 0];
         const index = axis === "x" ? 0 : 2;
         point[index] += Math.sign(speed) * 0.5;
         force[index] = speed * 0.12;
         this.field.push(point, force, 1.6);
       }
-      player2[name] *= -0.25;
+      player[name] *= -0.25;
     }
     /** Avança os passos; a cada pisada, o chão balança. */
     #walk(dt, speed) {
-      const { player: player2 } = this;
-      const before = player2.stride;
-      player2.stride += speed * dt * 2.1;
-      const didStep = Math.floor(before / Math.PI) !== Math.floor(player2.stride / Math.PI);
+      const { player } = this;
+      const before = player.stride;
+      player.stride += speed * dt * 2.1;
+      const didStep = Math.floor(before / Math.PI) !== Math.floor(player.stride / Math.PI);
       if (!didStep || speed <= 1) return;
       this.events.emit("player:stepped");
-      this.field.push([player2.x, player2.y, player2.z], [0, -1.5, 0], 1.7, 0.5);
+      this.field.push([player.x, player.y, player.z], [0, -1.5, 0], 1.7, 0.5);
     }
     /** O peso do jogador afunda o chão; um chão que sobe rápido o joga para cima. */
     #pressGround(dt) {
-      const { player: player2, field: field2 } = this;
-      field2.push([player2.x, player2.y, player2.z], [0, -20 * dt, 0], 1.8);
-      const rising = field2.risingSpeedAt(
-        Math.round(player2.x),
-        Math.round(player2.y),
-        Math.round(player2.z)
+      const { player, field } = this;
+      field.push([player.x, player.y, player.z], [0, -20 * dt, 0], 1.8);
+      const rising = field.risingSpeedAt(
+        Math.round(player.x),
+        Math.round(player.y),
+        Math.round(player.z)
       );
       if (rising <= 5.5) return;
-      player2.vy = Math.min(rising * 0.9, 12);
-      player2.isOnGround = false;
+      player.vy = Math.min(rising * 0.9, 12);
+      player.isOnGround = false;
     }
     /** O jogador balança junto com o chão. */
     #followGround(dt) {
-      const { player: player2 } = this;
-      const target = player2.isOnGround ? this.field.offsetAt(player2.x, player2.y, player2.z) : [0, 0, 0];
+      const { player } = this;
+      const target = player.isOnGround ? this.field.offsetAt(player.x, player.y, player.z) : [0, 0, 0];
       const amount = 1 - Math.exp(-22 * dt);
       for (let axis = 0; axis < 3; axis++) {
-        player2.groundOffset[axis] += (target[axis] - player2.groundOffset[axis]) * amount;
+        player.groundOffset[axis] += (target[axis] - player.groundOffset[axis]) * amount;
       }
     }
   };
@@ -4506,14 +4805,14 @@ h3 {
     nextBounce = 0;
     #next = new Float32Array(NUMBERS2);
     /** Usa quase tudo em volta do jogador: mundo, gelatina, batidas e teclas. */
-    constructor({ player: player2, limbs: limbs2, world: world2, field: field2, collision, options: options2, input: input2, events: events2 }) {
-      this.player = player2;
-      this.limbs = limbs2;
+    constructor({ player, limbs, world: world2, field, collision, options, input, events: events2 }) {
+      this.player = player;
+      this.limbs = limbs;
       this.world = world2;
-      this.field = field2;
+      this.field = field;
       this.collision = collision;
-      this.options = options2;
-      this.input = input2;
+      this.options = options;
+      this.input = input;
       this.events = events2;
     }
     /** Amolece o corpo. */
@@ -4523,59 +4822,59 @@ h3 {
       this.events.emit("ragdoll:starting");
       this.getUpAfter = getUpAfter;
       this.time = 0;
-      const { player: player2 } = this;
-      const { forward } = player2.sides;
+      const { player } = this;
+      const { forward } = player.sides;
       const { positions, velocities } = this.limbs;
       for (let i = 0; i < NUMBERS2; i += 3) {
-        const height = clamp((positions[i + 1] - player2.y) / 1.6, 0, 1.1);
-        velocities[i] = player2.vx + forward[0] * 2.6 * height + random(-1, 1);
-        velocities[i + 1] = player2.vy + 1.2 + random(-1, 1);
-        velocities[i + 2] = player2.vz + forward[2] * 2.6 * height + random(-1, 1);
+        const height = clamp((positions[i + 1] - player.y) / 1.6, 0, 1.1);
+        velocities[i] = player.vx + forward[0] * 2.6 * height + random(-1, 1);
+        velocities[i + 1] = player.vy + 1.2 + random(-1, 1);
+        velocities[i + 2] = player.vz + forward[2] * 2.6 * height + random(-1, 1);
         this.#freeFromBlock(i);
       }
       this.events.emit("ragdoll:started");
     }
     /** Traz para perto do jogador um ponto que ficou dentro de um bloco. */
     #freeFromBlock(i) {
-      const { player: player2 } = this;
+      const { player } = this;
       const { positions } = this.limbs;
       const block = [positions[i], positions[i + 1], positions[i + 2]].map(Math.floor);
       if (!this.world.isSolid(...block)) return;
-      positions[i] = player2.x;
-      positions[i + 2] = player2.z;
-      positions[i + 1] = Math.max(positions[i + 1], player2.y + 0.1);
+      positions[i] = player.x;
+      positions[i + 2] = player.z;
+      positions[i + 1] = Math.max(positions[i + 1], player.y + 0.1);
     }
     /** Endurece o corpo e põe o jogador em pé, no lugar livre mais perto. */
     stop() {
       this.isActive = false;
       this.getUpAfter = 0;
-      const { player: player2 } = this;
+      const { player } = this;
       const { positions, velocities } = this.limbs;
-      player2.x = positions[HIPS];
-      player2.z = positions[HIPS + 2];
+      player.x = positions[HIPS];
+      player.z = positions[HIPS + 2];
       const lowest = positions[HIPS + 1] - 0.4;
-      player2.vx = velocities[HIPS] * 0.5;
-      player2.vz = velocities[HIPS + 2] * 0.5;
-      player2.vy = 3;
+      player.vx = velocities[HIPS] * 0.5;
+      player.vz = velocities[HIPS + 2] * 0.5;
+      player.vy = 3;
       const place = this.#findStandingPlace(lowest);
-      if (place) [player2.x, player2.y, player2.z] = place;
-      else player2.y = lowest + 3;
-      player2.isOnGround = false;
+      if (place) [player.x, player.y, player.z] = place;
+      else player.y = lowest + 3;
+      player.isOnGround = false;
       this.events.emit("ragdoll:stopped");
-      this.field.push([player2.x, player2.y, player2.z], [0, -4, 0], 2.5, 2);
+      this.field.push([player.x, player.y, player.z], [0, -4, 0], 2.5, 2);
     }
     /** Procura um lugar em que o corpo caiba: primeiro para cima, depois para os lados. */
     #findStandingPlace(lowest) {
-      const { player: player2 } = this;
+      const { player } = this;
       for (let ring = 0; ring < 3; ring++) {
         for (let step = 0; step < 14; step++) {
           for (const [dx, dz] of [[0, 0], ...SIDES]) {
             const place = [
-              player2.x + dx * ring * 0.5,
+              player.x + dx * ring * 0.5,
               lowest + step * 0.25,
-              player2.z + dz * ring * 0.5
+              player.z + dz * ring * 0.5
             ];
-            if (!player2.collidesAt(...place)) return place;
+            if (!player.collidesAt(...place)) return place;
           }
         }
       }
@@ -4708,18 +5007,18 @@ h3 {
     }
     /** Leva o jogador junto com o quadril e confere se está na hora de levantar. */
     #carryPlayer() {
-      const { player: player2, limbs: limbs2 } = this;
-      const { positions, velocities } = limbs2;
-      player2.x = positions[HIPS];
-      player2.y = positions[HIPS + 1] - 0.75;
-      player2.z = positions[HIPS + 2];
-      player2.vx = velocities[HIPS];
-      player2.vy = velocities[HIPS + 1];
-      player2.vz = velocities[HIPS + 2];
-      player2.groundOffset.fill(0);
-      if (player2.y < BOTTOM_OF_WORLD3) {
+      const { player, limbs } = this;
+      const { positions, velocities } = limbs;
+      player.x = positions[HIPS];
+      player.y = positions[HIPS + 1] - 0.75;
+      player.z = positions[HIPS + 2];
+      player.vx = velocities[HIPS];
+      player.vy = velocities[HIPS + 1];
+      player.vz = velocities[HIPS + 2];
+      player.groundOffset.fill(0);
+      if (player.y < BOTTOM_OF_WORLD3) {
         this.stop();
-        placeAtSpawn(player2, limbs2, this.world);
+        placeAtSpawn(player, limbs, this.world);
       }
       if (this.getUpAfter <= 0 || this.time <= this.getUpAfter) return;
       const speed = Math.hypot(velocities[HIPS], velocities[HIPS + 1], velocities[HIPS + 2]);
@@ -4744,13 +5043,13 @@ h3 {
     /** Conta o tempo até recuperar um ponto de vida. */
     healTimer = 0;
     /** Usa o corpo mole, porque quem morre amolece, e o inventário, para comer. */
-    constructor({ player: player2, limbs: limbs2, ragdoll: ragdoll2, inventory: inventory2, world: world2, options: options2, events: events2 }) {
-      this.player = player2;
-      this.limbs = limbs2;
-      this.ragdoll = ragdoll2;
-      this.inventory = inventory2;
+    constructor({ player, limbs, ragdoll, inventory, world: world2, options, events: events2 }) {
+      this.player = player;
+      this.limbs = limbs;
+      this.ragdoll = ragdoll;
+      this.inventory = inventory;
       this.world = world2;
-      this.options = options2;
+      this.options = options;
       this.events = events2;
     }
     /** O jogador derreteu e ainda não voltou. */
@@ -4786,16 +5085,16 @@ h3 {
     }
     /** Empurrão que vem junto com o dano. */
     #pushPlayer(pushX, pushZ) {
-      const { player: player2 } = this;
+      const { player } = this;
       if (this.ragdoll.isActive) {
         this.limbs.push(pushX, 3, pushZ);
         return;
       }
-      player2.vx += pushX;
-      player2.vz += pushZ;
+      player.vx += pushX;
+      player.vz += pushZ;
       if (pushX || pushZ) {
-        player2.vy = 5;
-        player2.isOnGround = false;
+        player.vy = 5;
+        player.isOnGround = false;
       }
     }
     /** Come uma fruta, se precisar e tiver. */
@@ -4838,10 +5137,10 @@ h3 {
     }
     /** A seiva grudada perde o efeito aos poucos. */
     #wearOffSap(dt) {
-      const { player: player2 } = this;
-      if (player2.sapTime <= 0) return;
-      player2.sapTime -= dt;
-      if (player2.sapTime <= 0) this.events.emit("sap:gone");
+      const { player } = this;
+      if (player.sapTime <= 0) return;
+      player.sapTime -= dt;
+      if (player.sapTime <= 0) this.events.emit("sap:gone");
     }
     /** Conta o tempo e traz o jogador de volta, com tudo cheio. */
     #waitToRevive(dt) {
@@ -4956,10 +5255,10 @@ h3 {
     /** Quantos objetivos já foram cumpridos. */
     completed = 0;
     /** Olha o inventário, a bancada e os dias para saber o que já foi feito. */
-    constructor(inventory2, craftingGrid2, dayCycle2, events2) {
-      this.inventory = inventory2;
-      this.craftingGrid = craftingGrid2;
-      this.dayCycle = dayCycle2;
+    constructor(inventory, craftingGrid, dayCycle, events2) {
+      this.inventory = inventory;
+      this.craftingGrid = craftingGrid;
+      this.dayCycle = dayCycle;
       this.events = events2;
     }
     /** Texto do objetivo atual, ou `null` se todos já foram cumpridos. */
@@ -5050,8 +5349,8 @@ h3 {
   var ease = (t) => t * t * (3 - 2 * t);
   var Noise = class {
     /** Recebe a semente: o número que define o mundo inteiro. */
-    constructor(seed) {
-      this.seed = seed;
+    constructor(seed2) {
+      this.seed = seed2;
     }
     /** Sorteio de 0 a 1 para uma coluna do mundo. */
     at2(x, z, layer = 0) {
@@ -5101,8 +5400,8 @@ h3 {
     #lastKey = -1;
     #lastChunk = null;
     /** Cria um mundo a partir de uma semente. */
-    constructor(seed, events2) {
-      this.noise = new Noise(seed);
+    constructor(seed2, events2) {
+      this.noise = new Noise(seed2);
       this.terrain = new Terrain(this.noise);
       this.events = events2;
     }
@@ -5111,8 +5410,8 @@ h3 {
       return this.noise.seed;
     }
     /** Joga fora o mundo atual e começa outro. */
-    startOver(seed) {
-      this.noise.seed = seed;
+    startOver(seed2) {
+      this.noise.seed = seed2;
       this.edits = /* @__PURE__ */ new Map();
       this.chunks.clear();
       this.#lastKey = -1;
@@ -5260,23 +5559,23 @@ h3 {
   };
 
   // src/game/create-game.js
-  function createGame({ seed, options: options2 }) {
-    const game2 = { options: options2, events: new Events(), clock: new GameClock(), input: new InputState() };
-    const { events: events2, clock: clock2 } = game2;
-    game2.world = new World(seed, events2);
-    game2.field = new JellyField(game2.world, options2, clock2);
+  function createGame({ seed: seed2, options }) {
+    const game2 = { options, events: new Events(), clock: new GameClock(), input: new InputState() };
+    const { events: events2, clock } = game2;
+    game2.world = new World(seed2, events2);
+    game2.field = new JellyField(game2.world, options, clock);
     game2.collision = new PointCollision(game2.world, game2.field);
     game2.particles = new Particles(game2.collision);
     game2.softBodies = new SoftBodyPhysics(game2);
-    game2.fallingBlocks = new FallingBlocks(game2.world, options2, events2);
+    game2.fallingBlocks = new FallingBlocks(game2.world, options, events2);
     game2.waterFlow = new WaterFlow(game2.world);
-    game2.inventory = new Inventory(options2, events2);
-    game2.craftingGrid = new CraftingGrid(game2.inventory, options2, events2);
+    game2.inventory = new Inventory(options, events2);
+    game2.craftingGrid = new CraftingGrid(game2.inventory, options, events2);
     game2.dayCycle = new DayCycle();
     game2.goals = new GoalTracker(game2.inventory, game2.craftingGrid, game2.dayCycle, events2);
     game2.player = new Player(game2.world);
-    game2.limbs = new Limbs(game2.player, options2);
-    game2.armSway = new ArmSway(game2.player, options2);
+    game2.limbs = new Limbs(game2.player, options);
+    game2.armSway = new ArmSway(game2.player, options);
     game2.ragdoll = new Ragdoll(game2);
     game2.survival = new Survival(game2);
     game2.movement = new Movement(game2);
@@ -5293,11 +5592,11 @@ h3 {
     return game2;
   }
   function connect(game2) {
-    const { events: events2, field: field2, fallingBlocks: fallingBlocks2, fallingHits, foeBehavior, hands, waterFlow } = game2;
-    events2.on("trunk:lost", (trunk) => fallingBlocks2.trunkLost(trunk));
-    events2.on("block:changed", ({ x, y, z }) => field2.refreshBlock(x, y, z));
+    const { events: events2, field, fallingBlocks, fallingHits, foeBehavior, hands, waterFlow } = game2;
+    events2.on("trunk:lost", (trunk) => fallingBlocks.trunkLost(trunk));
+    events2.on("block:changed", ({ x, y, z }) => field.refreshBlock(x, y, z));
     events2.on("block:changed", (change) => waterFlow.blockChanged(change));
-    events2.on("block:changed", (change) => fallingBlocks2.blockChanged(change));
+    events2.on("block:changed", (change) => fallingBlocks.blockChanged(change));
     events2.on("column:moved", ({ column }) => fallingHits.strike(column));
     events2.on("column:landed", (landing) => fallingHits.land(landing));
     events2.on("fuse:ended", ({ x, y, z }) => game2.explosions.explode(x, y, z));
@@ -5306,6 +5605,213 @@ h3 {
       hands.letGo();
     });
   }
+
+  // src/game/new-world.js
+  var pickSeed = () => Math.random() * 1e9 | 0;
+  function beginWorld({ inventory, player, limbs, world: world2 }) {
+    inventory.reset();
+    placeAtSpawn(player, limbs, world2);
+  }
+  function replaceWorld(game2, seed2) {
+    const { player, limbs, world: world2, ragdoll } = game2;
+    game2.inventory.reset();
+    game2.goals.completed = 0;
+    game2.craftingGrid.cells = [];
+    game2.survival.reset();
+    world2.startOver(seed2);
+    game2.entities.clear();
+    game2.sapBalls.clear();
+    game2.particles.clear();
+    game2.waterFlow.clear();
+    game2.fallingBlocks.clear();
+    player.isFlying = false;
+    player.clingingFoe = null;
+    player.sapTime = 0;
+    if (ragdoll.isActive) ragdoll.stop();
+    game2.dayCycle.reset();
+    placeAtSpawn(player, limbs, world2);
+    game2.field.reset();
+  }
+
+  // src/input/controls.js
+  var LEFT_BUTTON = 0;
+  var RIGHT_BUTTON = 2;
+  var TURN_PER_PIXEL = 23e-4;
+  var GLITCH = 400;
+  var MAX_MOVE = 250;
+  var MAX_PITCH = 1.55;
+  var DOUBLE_TAP_SECONDS = 0.32;
+  var LONG_AGO = -9;
+  var GAME_KEYS = /^(Space|Arrow|Digit|Key|Tab|Shift|Slash|Quote)/;
+  var Controls = class {
+    #lastJump = LONG_AGO;
+    /** O que cada tecla faz quando é apertada; andar e pular são lidos em `InputState`. */
+    #actions = {
+      KeyF: () => this.game.survival.eat(),
+      KeyQ: () => this.game.hands.throwBlock(),
+      KeyR: () => this.#toggleRagdoll(),
+      KeyV: () => this.game.camera.toggleView(),
+      Space: () => this.#checkDoubleTap()
+    };
+    /** Liga as teclas e o mouse ao jogo e às telas. */
+    constructor({ canvas: canvas2, game: game2, screens: screens2, bag: bag2, hud: hud2, pointerLock: pointerLock2 }) {
+      this.game = game2;
+      this.screens = screens2;
+      this.bag = bag2;
+      this.hud = hud2;
+      this.pointerLock = pointerLock2;
+      const { input } = game2;
+      canvas2.addEventListener("mousedown", (event) => this.#pressButton(event));
+      addEventListener("mouseup", ({ button }) => {
+        if (button === LEFT_BUTTON) input.leftButton = false;
+        if (button === RIGHT_BUTTON) input.rightButton = false;
+      });
+      addEventListener("mousemove", (event) => this.#look(event));
+      addEventListener("contextmenu", (event) => event.preventDefault());
+      addEventListener("wheel", (event) => this.#scroll(event), { passive: true });
+      addEventListener("keydown", (event) => this.#pressKey(event));
+      addEventListener("keyup", ({ code }) => input.keys[code] = false);
+      addEventListener("blur", () => input.clear());
+    }
+    /** Gira o olhar. */
+    #look({ movementX, movementY }) {
+      if (!this.screens.isPlaying || !this.pointerLock.canLook) return;
+      if (Math.abs(movementX) > GLITCH || Math.abs(movementY) > GLITCH) return;
+      const { player, options } = this.game;
+      const turn = TURN_PER_PIXEL * options.mouseSensitivity;
+      player.yaw -= clamp(movementX, -MAX_MOVE, MAX_MOVE) * turn;
+      const pitch = player.pitch - clamp(movementY, -MAX_MOVE, MAX_MOVE) * turn;
+      player.pitch = clamp(pitch, -MAX_PITCH, MAX_PITCH);
+    }
+    /** Esquerdo quebra e bate; direito usa, coloca e agarra. */
+    #pressButton({ button }) {
+      if (!this.screens.isPlaying) return;
+      const { input, hands, aim, ragdoll } = this.game;
+      if (!this.pointerLock.isActive && this.pointerLock.isRefused) this.pointerLock.request();
+      if (button === LEFT_BUTTON) {
+        input.leftButton = true;
+        hands.readyToHit();
+      }
+      if (button === RIGHT_BUTTON && !ragdoll.isActive) {
+        input.rightButton = true;
+        aim.update();
+        hands.use();
+      }
+    }
+    /** A roda do mouse passa pela barra rápida. */
+    #scroll({ deltaY }) {
+      if (!this.screens.isPlaying) return;
+      this.#selectSlot(this.game.inventory.selected + (deltaY > 0 ? 1 : -1));
+    }
+    /** Escolhe um lugar da barra rápida e mostra o nome do item. */
+    #selectSlot(slot) {
+      this.game.inventory.select(slot);
+      this.hud.showItemName();
+    }
+    /** Trata uma tecla apertada; com Ctrl, Alt ou Meta ela é do navegador. */
+    #pressKey(event) {
+      const { code, repeat } = event;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (code === "KeyE" && !repeat) {
+        this.#toggleBag();
+        return;
+      }
+      if (code === "Escape") {
+        if (this.screens.isPlaying || this.bag.isOpen) this.screens.pause();
+        return;
+      }
+      if (!this.screens.isPlaying) return;
+      if (GAME_KEYS.test(code)) event.preventDefault();
+      this.game.input.keys[code] = true;
+      if (repeat) return;
+      if (code.startsWith("Digit")) this.#selectSlot((Number(code[5]) + 9) % 10);
+      this.#actions[code]?.();
+    }
+    /** Abre ou fecha a mochila. */
+    #toggleBag() {
+      if (this.screens.isPlaying) this.screens.openBag();
+      else if (this.bag.isOpen) this.screens.play();
+    }
+    /** Amolece o corpo ou levanta. */
+    #toggleRagdoll() {
+      const { ragdoll, survival } = this.game;
+      if (survival.isDead) return;
+      if (ragdoll.isActive) ragdoll.stop();
+      else ragdoll.start();
+    }
+    /** No modo livre, dois toques seguidos no espaço começam ou param o voo. */
+    #checkDoubleTap() {
+      const { options, ragdoll, clock, player } = this.game;
+      const isDoubleTap = clock.time - this.#lastJump < DOUBLE_TAP_SECONDS;
+      if (!options.freeMode || ragdoll.isActive || !isDoubleTap) {
+        this.#lastJump = clock.time;
+        return;
+      }
+      player.isFlying = !player.isFlying;
+      player.vy = 0;
+      this.#lastJump = LONG_AGO;
+    }
+  };
+
+  // src/input/pointer-lock.js
+  var SETTLE_MS = 90;
+  var PointerLock = class {
+    /** O navegador recusou; o mouse passa a valer mesmo solto. */
+    isRefused = false;
+    #isRequesting = false;
+    #lockedAt = -1e4;
+    /** `canvas` é o elemento que prende o mouse. */
+    constructor(canvas2) {
+      this.canvas = canvas2;
+    }
+    /** `isWanted` diz se o jogo quer o mouse agora; `onLost` é chamado se o jogador o soltar. */
+    listen({ isWanted, onLost }) {
+      document.addEventListener("pointerlockchange", () => {
+        if (this.isActive) {
+          this.#lockedAt = performance.now();
+          this.#isRequesting = false;
+          this.isRefused = false;
+          if (!isWanted()) this.release();
+        } else if (isWanted() && !this.isRefused && !this.#isRequesting) {
+          onLost();
+        }
+      });
+      document.addEventListener("pointerlockerror", () => this.#refuse());
+    }
+    /** O mouse está preso no jogo. */
+    get isActive() {
+      return Boolean(document.pointerLockElement);
+    }
+    /** Mexer o mouse deve girar o olhar. */
+    get canLook() {
+      if (this.#isRequesting) return false;
+      if (!this.isActive && !this.isRefused) return false;
+      return performance.now() - this.#lockedAt >= SETTLE_MS;
+    }
+    /** Pede a captura. Cada navegador responde de um jeito: com promessa, com aviso ou com erro. */
+    request() {
+      this.isRefused = false;
+      this.#isRequesting = true;
+      try {
+        const answer = this.canvas.requestPointerLock();
+        answer?.then?.(
+          () => this.#isRequesting = false,
+          () => this.#refuse()
+        );
+      } catch {
+        this.#refuse();
+      }
+    }
+    /** Segue o jogo sem a captura. */
+    #refuse() {
+      this.#isRequesting = false;
+      this.isRefused = true;
+    }
+    /** Solta o mouse. */
+    release() {
+      if (this.isActive) document.exitPointerLock();
+    }
+  };
 
   // src/core/mat4.js
   function multiplyMatrices(a, b) {
@@ -5393,10 +5899,10 @@ h3 {
     #viewAngle = toRadians(VIEW_ANGLE);
     #shake = 0;
     /** Recebe quem ela segue e o mundo, para não atravessar paredes. */
-    constructor({ player: player2, limbs: limbs2, ragdoll: ragdoll2, world: world2 }) {
-      this.player = player2;
-      this.limbs = limbs2;
-      this.ragdoll = ragdoll2;
+    constructor({ player, limbs, ragdoll, world: world2 }) {
+      this.player = player;
+      this.limbs = limbs;
+      this.ragdoll = ragdoll;
       this.world = world2;
     }
     /** Troca entre primeira e terceira pessoa. */
@@ -5419,14 +5925,14 @@ h3 {
     }
     /** Corpo mole visto por dentro: a câmera gira junto com a cabeça, um pouco atrasada. */
     #followLimpHead(dt) {
-      const { limbs: limbs2, player: player2 } = this;
-      const head = limbs2.at(POINT.HEAD);
-      const up = normalize(subtract(head, limbs2.at(POINT.CHEST)));
-      const side = normalize(subtract(limbs2.at(POINT.RIGHT_SHOULDER), limbs2.at(POINT.LEFT_SHOULDER)));
+      const { limbs, player } = this;
+      const head = limbs.at(POINT.HEAD);
+      const up = normalize(subtract(head, limbs.at(POINT.CHEST)));
+      const side = normalize(subtract(limbs.at(POINT.RIGHT_SHOULDER), limbs.at(POINT.LEFT_SHOULDER)));
       const face = normalize(cross(up, side));
       const right = normalize(cross(face, up));
-      const level = Math.cos(player2.pitch);
-      const tilt = Math.sin(player2.pitch);
+      const level = Math.cos(player.pitch);
+      const tilt = Math.sin(player.pitch);
       const look = normalize(face.map((value, i) => value * level + up[i] * tilt));
       const amount = 1 - Math.exp(-9 * dt);
       this.forward = normalize(this.forward.map((value, i) => lerp(value, look[i], amount)));
@@ -5437,30 +5943,30 @@ h3 {
     }
     /** Em pé: fica nos olhos, sobe e desce com os passos e inclina de leve. */
     #followEyes() {
-      const { player: player2 } = this;
-      const { groundOffset } = player2;
-      const { right } = player2.sides;
-      const walk = clamp(player2.walkSpeed / 5, 0, 1.4);
-      const bob = player2.isOnGround ? Math.abs(Math.sin(player2.stride)) * 0.055 * walk : 0;
+      const { player } = this;
+      const { groundOffset } = player;
+      const { right } = player.sides;
+      const walk = clamp(player.walkSpeed / 5, 0, 1.4);
+      const bob = player.isOnGround ? Math.abs(Math.sin(player.stride)) * 0.055 * walk : 0;
       this.position = [
-        player2.x + groundOffset[0],
-        player2.y + EYE_HEIGHT - player2.crouch * 0.22 + groundOffset[1] + bob,
-        player2.z + groundOffset[2]
+        player.x + groundOffset[0],
+        player.y + EYE_HEIGHT - player.crouch * 0.22 + groundOffset[1] + bob,
+        player.z + groundOffset[2]
       ];
-      const roll2 = Math.sin(player2.stride) * 8e-3 * walk;
-      this.forward = player2.lookDirection;
+      const roll2 = Math.sin(player.stride) * 8e-3 * walk;
+      this.forward = player.lookDirection;
       this.up = normalize(cross(right, this.forward).map((value, i) => value + right[i] * roll2));
       this.right = cross(this.forward, this.up);
     }
     /** Terceira pessoa: fica atrás do jogador, mais perto se houver uma parede no caminho. */
     #followFromBehind(isLimp) {
-      const { player: player2 } = this;
-      const { groundOffset } = player2;
-      this.right = player2.sides.right;
-      this.forward = player2.lookDirection;
+      const { player } = this;
+      const { groundOffset } = player;
+      this.right = player.sides.right;
+      this.forward = player.lookDirection;
       this.up = cross(this.right, this.forward);
       const [chestX, chestY, chestZ] = this.limbs.at(POINT.CHEST);
-      const target = isLimp ? [chestX, chestY + 0.5, chestZ] : [player2.x + groundOffset[0], player2.y + 1.5 + groundOffset[1], player2.z + groundOffset[2]];
+      const target = isLimp ? [chestX, chestY + 0.5, chestZ] : [player.x + groundOffset[0], player.y + 1.5 + groundOffset[1], player.z + groundOffset[2]];
       const back = this.forward.map((value) => -value);
       const wall = castRay(this.world, target, back, 4.6);
       this.distance = wall ? Math.max(0.3, wall.distance - 0.25) : FREE_DISTANCE;
@@ -5516,9 +6022,9 @@ h3 {
     #circle = [];
     #radius = 0;
     /** `chunkRenderer` é quem monta e apaga os desenhos. */
-    constructor(world2, options2, chunkRenderer2) {
+    constructor(world2, options, chunkRenderer2) {
       this.world = world2;
-      this.options = options2;
+      this.options = options;
       this.chunkRenderer = chunkRenderer2;
     }
     /** Trabalha por no máximo `budget` milésimos de segundo; o resto fica para o próximo quadro. */
@@ -6061,13 +6567,13 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     [3, 7]
   ];
   var NUMBERS_PER_EDGE = 6;
-  function outlinePoints([blockX, blockY, blockZ], field2) {
+  function outlinePoints([blockX, blockY, blockZ], field) {
     const corners = [];
     for (let i = 0; i < 8; i++) {
       const sides = [i & 1, i >> 1 & 1, i >> 2];
       const corner = [blockX + sides[0], blockY + sides[1], blockZ + sides[2]];
       const offset = [0, 0, 0];
-      field2.addNodeOffset(...corner, offset);
+      field.addNodeOffset(...corner, offset);
       corners.push(corner.map((value, k) => value + offset[k] + (sides[k] * 2 - 1) * GAP));
     }
     return new Float32Array(EDGES.flatMap(([from, to]) => [...corners[from], ...corners[to]]));
@@ -6088,7 +6594,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       gl2.bindVertexArray(null);
     }
     /** Desenha o contorno do bloco que está nesta posição. */
-    draw(block, field2, worldToScreen) {
+    draw(block, field, worldToScreen) {
       const { gl: gl2 } = this;
       const { program, uniforms } = this.program;
       gl2.useProgram(program);
@@ -6098,7 +6604,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       gl2.blendFunc(gl2.SRC_ALPHA, gl2.ONE_MINUS_SRC_ALPHA);
       gl2.bindVertexArray(this.vertexArray);
       gl2.bindBuffer(gl2.ARRAY_BUFFER, this.buffer);
-      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, outlinePoints(block, field2));
+      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, outlinePoints(block, field));
       gl2.drawArrays(gl2.LINES, 0, EDGES.length * 2);
     }
   };
@@ -6106,27 +6612,27 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   // src/render/shader-inputs.js
   var JELLY_UNIT = 0;
   var SHADOW_UNIT = 1;
-  function setTerrainInputs(gl2, { program, uniforms }, matrix, { field: field2, clock: clock2, options: options2 }) {
+  function setTerrainInputs(gl2, { program, uniforms }, matrix, { field, clock, options }) {
     gl2.useProgram(program);
     gl2.uniformMatrix4fv(uniforms.uVP, false, matrix);
     gl2.uniform1i(uniforms.uField, JELLY_UNIT);
-    gl2.uniform3i(uniforms.uBase, field2.origin[0], field2.origin[1], field2.origin[2]);
-    gl2.uniform1f(uniforms.uT2, clock2.time);
-    gl2.uniform1f(uniforms.uWob, options2.softness);
+    gl2.uniform3i(uniforms.uBase, field.origin[0], field.origin[1], field.origin[2]);
+    gl2.uniform1f(uniforms.uT2, clock.time);
+    gl2.uniform1f(uniforms.uWob, options.softness);
   }
-  function setLightInputs(gl2, { uniforms }, frame2, { clock: clock2, options: options2 }) {
-    const { sky, fog } = frame2;
-    gl2.uniform3fv(uniforms.uCam, frame2.eye);
+  function setLightInputs(gl2, { uniforms }, frame, { clock, options }) {
+    const { sky, fog } = frame;
+    gl2.uniform3fv(uniforms.uCam, frame.eye);
     gl2.uniform3fv(uniforms.uL, sky.lightDirection);
     gl2.uniform3fv(uniforms.uLc, sky.lightColor);
     gl2.uniform3fv(uniforms.uAmb, sky.ambientColor);
     gl2.uniform3fv(uniforms.uFogC, fog.color);
     gl2.uniform1f(uniforms.uFog, fog.distance);
-    gl2.uniform1f(uniforms.uT, clock2.time);
-    gl2.uniform1f(uniforms.uShOn, options2.shadows ? 1 : 0);
-    gl2.uniform1f(uniforms.uPx, options2.pixelated ? 1 : 0);
+    gl2.uniform1f(uniforms.uT, clock.time);
+    gl2.uniform1f(uniforms.uShOn, options.shadows ? 1 : 0);
+    gl2.uniform1f(uniforms.uPx, options.pixelated ? 1 : 0);
     gl2.uniform1i(uniforms.uSh, SHADOW_UNIT);
-    gl2.uniformMatrix4fv(uniforms.uSM, false, frame2.shadowMatrix);
+    gl2.uniformMatrix4fv(uniforms.uSM, false, frame.shadowMatrix);
   }
 
   // src/render/jelly-texture.js
@@ -6146,13 +6652,13 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_WRAP_R, gl2.REPEAT);
     }
     /** Copia o campo para a textura, se ele estiver se mexendo (ou se o jogo acabou de abrir). */
-    update(field2, clock2) {
+    update(field, clock) {
       const { gl: gl2 } = this;
       gl2.activeTexture(gl2.TEXTURE0 + JELLY_UNIT);
       gl2.bindTexture(gl2.TEXTURE_3D, this.texture);
-      if (!field2.isAwake && clock2.time >= 1) return;
+      if (!field.isAwake && clock.time >= 1) return;
       const { x, y, z } = FIELD_SIZE;
-      const { displacement } = field2;
+      const { displacement } = field;
       gl2.texSubImage3D(gl2.TEXTURE_3D, 0, 0, 0, 0, x, z, y, gl2.RGBA, gl2.FLOAT, displacement);
     }
   };
@@ -6489,17 +6995,17 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     const glow = id === LANTERN ? LANTERN_GLOW : 0;
     drawBlock(painter, box, light, { id, color: ITEM_COLORS[id], glow });
   }
-  function drawArm(painter, camera, { world: world2, player: player2, armSway, inventory: inventory2 }) {
+  function drawArm(painter, camera, { world: world2, player, armSway, inventory }) {
     const light = world2.lightAt(...camera.position);
     const surface = material(light, 0, BUBBLES2);
-    const hit = Math.sin(player2.armSwing * Math.PI);
+    const hit = Math.sin(player.armSwing * Math.PI);
     const sway = armSway.offset;
     drawSleeve(painter, camera, hit, sway, surface);
-    const id = inventory2.selectedItem;
+    const id = inventory.selectedItem;
     if (!id) return;
-    const { heldTool } = inventory2;
+    const { heldTool } = inventory;
     if (heldTool || id === ROD) drawHeldTool(painter, heldTool, camera, hit, sway, surface);
-    else if (inventory2.isAvailable(id)) drawHeldBlock(painter, id, camera, hit, sway, light);
+    else if (inventory.isAvailable(id)) drawHeldBlock(painter, id, camera, hit, sway, light);
   }
 
   // src/render/models/eyes.js
@@ -6551,11 +7057,11 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   // src/render/models/droplet-models.js
   var SAP_BALL_SIZE = 0.34;
   var box2 = createBox();
-  function drawSapBall(painter, { position }, { world: world2, clock: clock2 }) {
+  function drawSapBall(painter, { position }, { world: world2, clock }) {
     for (let corner = 0; corner < 8; corner++) {
       const sides = cornerSides(corner);
       for (let axis = 0; axis < 3; axis++) {
-        const wobble = 1 + 0.18 * Math.sin(clock2.time * 19 + axis * 2);
+        const wobble = 1 + 0.18 * Math.sin(clock.time * 19 + axis * 2);
         box2[corner * 3 + axis] = position[axis] + (sides[axis] - 0.5) * SAP_BALL_SIZE * wobble;
       }
     }
@@ -6621,11 +7127,11 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       box3[corner * 3 + 2] = column.z + 0.5 + (isFront * 2 - 1) * halfWidth + sway;
     }
   }
-  function drawFallingColumn(painter, column, { world: world2, clock: clock2 }) {
+  function drawFallingColumn(painter, column, { world: world2, clock }) {
     const x = column.x + 0.5;
     const z = column.z + 0.5;
     column.ids.forEach((id, level) => {
-      shapeBlock(column, level, clock2.time);
+      shapeBlock(column, level, clock.time);
       const light = world2.lightAt(x, column.y + level + 0.5, z);
       drawBlock(painter, box3, light, {
         id,
@@ -6830,23 +7336,23 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     const color = isFlashing ? LIT_FUSE_COLOR : ITEM_COLORS[id];
     drawBlock(painter, box4, light, { id, color, glow, bandGlow: glow });
   }
-  function drawBody(painter, body, { world: world2, clock: clock2 }) {
+  function drawBody(painter, body, { world: world2, clock }) {
     const { positions, wobbleOffset, center } = body;
     for (let i = 0; i < box4.length; i++) box4[i] = positions[i] + wobbleOffset[i % 3];
     const light = world2.lightAt(center[0], center[1] + 0.3, center[2]);
-    if (body.isFoe) FOE_MODELS[body.species.key](painter, box4, body, light, clock2.time);
+    if (body.isFoe) FOE_MODELS[body.species.key](painter, box4, body, light, clock.time);
     else if (body.isCreature) drawCritter(painter, box4, body, light);
     else drawLooseBlock(painter, body, light);
   }
   function drawBodies(painter, game2, { onlyNear }) {
-    const { player: player2 } = game2;
+    const { player } = game2;
     for (const ball of game2.sapBalls.balls) drawSapBall(painter, ball, game2);
     for (const body of game2.entities.bodies) {
-      if (onlyNear && !isNear(body.center, player2, FAR)) continue;
+      if (onlyNear && !isNear(body.center, player, FAR)) continue;
       drawBody(painter, body, game2);
     }
     for (const column of game2.fallingBlocks.columns) {
-      if (Math.hypot(column.x - player2.x, column.z - player2.z) > FAR) continue;
+      if (Math.hypot(column.x - player.x, column.z - player.z) > FAR) continue;
       drawFallingColumn(painter, column, game2);
     }
     for (const droplet of game2.particles.droplets) drawDroplet(painter, droplet, game2);
@@ -6865,9 +7371,9 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     [POINT.RIGHT_SHOULDER, POINT.RIGHT_ELBOW, 0.17, 0.15, CLOTHES],
     [POINT.RIGHT_ELBOW, POINT.RIGHT_HAND, 0.15, 0.17, SKIN]
   ];
-  function drawLimb(painter, limbs2, [from, to, startWidth, endWidth, color], right, surface) {
-    const start = limbs2.at(from);
-    const end = limbs2.at(to);
+  function drawLimb(painter, limbs, [from, to, startWidth, endWidth, color], right, surface) {
+    const start = limbs.at(from);
+    const end = limbs.at(to);
     const length = Math.hypot(...subtract(start, end));
     const thickness = clamp(Math.sqrt(restDistance(from, to) / (length + 0.01)), 0.6, 1.35);
     const box5 = boxBetween(start, end, right, {
@@ -6878,9 +7384,9 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     });
     painter.pill(box5, color, surface);
   }
-  function drawTrunk(painter, limbs2, right, surface) {
-    const hips = limbs2.at(POINT.HIPS);
-    const chest = limbs2.at(POINT.CHEST);
+  function drawTrunk(painter, limbs, right, surface) {
+    const hips = limbs.at(POINT.HIPS);
+    const chest = limbs.at(POINT.CHEST);
     const body = { startWidth: 0.4, endWidth: 0.5, depth: 0.3, overhang: 0.12 };
     painter.pill(boxBetween(hips, chest, right, body), CLOTHES, surface);
     const waist = { startWidth: 0.43, endWidth: 0.44, depth: 0.33, overhang: 0.1 };
@@ -6892,10 +7398,10 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       [1, 0.36, 1]
     );
   }
-  function headBox(limbs2, right) {
-    const { velocities } = limbs2;
-    const head = limbs2.at(POINT.HEAD);
-    const up = normalize(subtract(head, limbs2.at(POINT.CHEST)));
+  function headBox(limbs, right) {
+    const { velocities } = limbs;
+    const head = limbs.at(POINT.HEAD);
+    const up = normalize(subtract(head, limbs.at(POINT.CHEST)));
     const chest = POINT.CHEST * 3;
     const lag = [0, 1, 2].map(
       (axis) => clamp((velocities[axis] - velocities[chest + axis]) * -0.025, -0.12, 0.12)
@@ -6922,16 +7428,16 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     painter.pill(box5, STEM, surface, [0.46, 0.95, 0.46], [0.08, 0.25, 0.08]);
     painter.ball(box5, ITEM_COLORS[MOSS], surface, [0.48, 1.1, 0.36], [0.5, 0.12, 0.28]);
   }
-  function drawPlayer(painter, { player: player2, limbs: limbs2, ragdoll: ragdoll2, world: world2, clock: clock2 }, { showHead }) {
-    const light = world2.lightAt(player2.x, player2.y + 1, player2.z);
+  function drawPlayer(painter, { player, limbs, ragdoll, world: world2, clock }, { showHead }) {
+    const light = world2.lightAt(player.x, player.y + 1, player.z);
     const surface = material(light, 0, BUBBLES3);
-    const right = normalize(subtract(limbs2.at(POINT.LEFT_SHOULDER), limbs2.at(POINT.RIGHT_SHOULDER)));
-    for (const limb of LIMBS) drawLimb(painter, limbs2, limb, right, surface);
-    drawTrunk(painter, limbs2, right, surface);
+    const right = normalize(subtract(limbs.at(POINT.LEFT_SHOULDER), limbs.at(POINT.RIGHT_SHOULDER)));
+    for (const limb of LIMBS) drawLimb(painter, limbs, limb, right, surface);
+    drawTrunk(painter, limbs, right, surface);
     if (!showHead) return;
-    const isLimp = ragdoll2.isActive;
-    const isClosed = isLimp || clock2.time % 3.7 < 0.1;
-    drawHead(painter, headBox(limbs2, right), light, surface, { isLimp, isClosed });
+    const isLimp = ragdoll.isActive;
+    const isClosed = isLimp || clock.time % 3.7 < 0.1;
+    drawHead(painter, headBox(limbs, right), light, surface, { isLimp, isClosed });
   }
 
   // src/render/shaders/terrain.js
@@ -7251,7 +7757,7 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       this.vertexArray = gl2.createVertexArray();
     }
     /** Pinta o fundo; tudo o que vier depois fica na frente. */
-    draw(sky, camera, aspect, { clock: clock2, dayCycle: dayCycle2 }) {
+    draw(sky, camera, aspect, { clock, dayCycle }) {
       const { gl: gl2 } = this;
       const { program, uniforms } = this.program;
       const { halfHeight } = camera;
@@ -7270,8 +7776,8 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       gl2.uniform3fv(uniforms.uTop, sky.topColor);
       gl2.uniform3fv(uniforms.uHor, sky.horizonColor);
       gl2.uniform3fv(uniforms.uSun, sky.sunDirection);
-      gl2.uniform1f(uniforms.uT, clock2.time);
-      gl2.uniform1f(uniforms.uNight, 1 - dayCycle2.daylight);
+      gl2.uniform1f(uniforms.uT, clock.time);
+      gl2.uniform1f(uniforms.uNight, 1 - dayCycle.daylight);
       gl2.uniform2f(uniforms.uCamXZ, camera.position[0], camera.position[2]);
       gl2.bindVertexArray(this.vertexArray);
       gl2.drawArrays(gl2.TRIANGLES, 0, 3);
@@ -7295,9 +7801,9 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     const color = mixColor(SUNSET.light, DAY.light, smoothstep(0.05, 0.4, height));
     return color.map((value) => value * strength);
   }
-  function describeSky(dayCycle2) {
-    const { daylight } = dayCycle2;
-    const sun = dayCycle2.sunDirection();
+  function describeSky(dayCycle) {
+    const { daylight } = dayCycle;
+    const sun = dayCycle.sunDirection();
     const height = sun[1];
     const sunset = Math.max(0, 1 - Math.abs(height) / 0.32) * 0.8;
     return {
@@ -7353,37 +7859,37 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     render(dt, isPlaying) {
       const { gl: gl2, game: game2 } = this;
       if (!this.#fitCanvas()) return;
-      const { camera, dayCycle: dayCycle2, field: field2, clock: clock2, player: player2, options: options2 } = game2;
+      const { camera, dayCycle, field, clock, player, options } = game2;
       camera.follow(dt);
-      dayCycle2.updateDaylight();
-      const sky = describeSky(dayCycle2);
-      const worldToLight = shadowMatrix(sky.lightDirection, [player2.x, player2.y, player2.z]);
-      this.jellyTexture.update(field2, clock2);
+      dayCycle.updateDaylight();
+      const sky = describeSky(dayCycle);
+      const worldToLight = shadowMatrix(sky.lightDirection, [player.x, player.y, player.z]);
+      this.jellyTexture.update(field, clock);
       this.shadowMap.bind();
       gl2.enable(gl2.DEPTH_TEST);
       gl2.disable(gl2.BLEND);
-      if (options2.shadows) this.shadowMap.capture(() => this.#drawShadows(worldToLight));
-      const frame2 = this.#startFrame(dt, sky, worldToLight);
-      this.sky.draw(sky, camera, frame2.aspect, game2);
-      const chunks = this.#findVisibleChunks(frame2.worldToScreen);
-      this.#drawTerrain(frame2, chunks);
-      this.#drawModels(frame2);
+      if (options.shadows) this.shadowMap.capture(() => this.#drawShadows(worldToLight));
+      const frame = this.#startFrame(dt, sky, worldToLight);
+      this.sky.draw(sky, camera, frame.aspect, game2);
+      const chunks = this.#findVisibleChunks(frame.worldToScreen);
+      this.#drawTerrain(frame, chunks);
+      this.#drawModels(frame);
       if (isPlaying && game2.aim.block) {
-        this.outline.draw(game2.aim.block.block, field2, frame2.worldToScreen);
+        this.outline.draw(game2.aim.block.block, field, frame.worldToScreen);
       }
-      this.#drawClearBlocks(frame2, chunks);
-      if (isPlaying && camera.isFirstPerson && !game2.ragdoll.isActive) this.#drawArm(frame2);
+      this.#drawClearBlocks(frame, chunks);
+      if (isPlaying && camera.isFirstPerson && !game2.ragdoll.isActive) this.#drawArm(frame);
       gl2.bindVertexArray(null);
     }
     /** Acompanha o tamanho da janela; devolve `false` se não há onde desenhar. */
     #fitCanvas() {
-      const { canvas } = this.gl;
+      const { canvas: canvas2 } = this.gl;
       const ratio = Math.min(devicePixelRatio || 1, MAX_PIXEL_RATIO);
       const width = Math.round(innerWidth * ratio);
       const height = Math.round(innerHeight * ratio);
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
+      if (canvas2.width !== width || canvas2.height !== height) {
+        canvas2.width = width;
+        canvas2.height = height;
       }
       return width > 0 && height > 0;
     }
@@ -7422,11 +7928,11 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     }
     /** Neblina que esconde o fim do mundo; dentro da água é azul e bem mais perto. */
     #describeFog(sky) {
-      const { options: options2, dayCycle: dayCycle2 } = this.game;
+      const { options, dayCycle } = this.game;
       if (!this.isUnderwater) {
-        return { distance: options2.viewDistance * CHUNK_SIZE - 4, color: sky.horizonColor };
+        return { distance: options.viewDistance * CHUNK_SIZE - 4, color: sky.horizonColor };
       }
-      const brightness = 0.15 + 0.85 * dayCycle2.daylight;
+      const brightness = 0.15 + 0.85 * dayCycle.daylight;
       return { distance: UNDERWATER_VIEW, color: UNDERWATER_COLOR.map((v) => v * brightness) };
     }
     /** Pedaços do mundo que aparecem na tela, do mais perto para o mais longe. */
@@ -7445,38 +7951,38 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
       return found.sort((a, b) => a.distance - b.distance).map(({ chunk }) => chunk);
     }
     /** Blocos fechados. */
-    #drawTerrain(frame2, chunks) {
+    #drawTerrain(frame, chunks) {
       const { gl: gl2 } = this;
-      this.#startTerrain(frame2);
+      this.#startTerrain(frame);
       gl2.enable(gl2.CULL_FACE);
       for (const chunk of chunks) this.chunkRenderer.drawOpaque(this.terrainProgram, chunk);
       gl2.disable(gl2.CULL_FACE);
     }
     /** Prepara o shader do terreno para a tela. */
-    #startTerrain(frame2) {
+    #startTerrain(frame) {
       const { gl: gl2, game: game2, terrainProgram } = this;
-      setTerrainInputs(gl2, terrainProgram, frame2.worldToScreen, game2);
-      setLightInputs(gl2, terrainProgram, frame2, game2);
+      setTerrainInputs(gl2, terrainProgram, frame.worldToScreen, game2);
+      setLightInputs(gl2, terrainProgram, frame, game2);
     }
     /** Corpos soltos e, se a câmera estiver fora dele, o jogador. */
-    #drawModels(frame2) {
+    #drawModels(frame) {
       const { gl: gl2, game: game2, painter } = this;
-      const { camera, ragdoll: ragdoll2 } = game2;
-      painter.startColors(frame2.worldToScreen);
-      setLightInputs(gl2, painter.colorProgram, frame2, game2);
+      const { camera, ragdoll } = game2;
+      painter.startColors(frame.worldToScreen);
+      setLightInputs(gl2, painter.colorProgram, frame, game2);
       drawBodies(painter, game2, { onlyNear: false });
       if (!camera.isFirstPerson) {
         if (camera.distance > MIN_PLAYER_DISTANCE) drawPlayer(painter, game2, { showHead: true });
-      } else if (ragdoll2.isActive) {
+      } else if (ragdoll.isActive) {
         drawPlayer(painter, game2, { showHead: false });
       }
     }
     /** Água e vidro: do mais longe para o mais perto, para um aparecer através do outro. */
-    #drawClearBlocks(frame2, chunks) {
+    #drawClearBlocks(frame, chunks) {
       const { gl: gl2 } = this;
       gl2.enable(gl2.BLEND);
       gl2.blendFunc(gl2.SRC_ALPHA, gl2.ONE_MINUS_SRC_ALPHA);
-      this.#startTerrain(frame2);
+      this.#startTerrain(frame);
       for (let i = chunks.length - 1; i >= 0; i--) {
         this.chunkRenderer.drawClear(this.terrainProgram, chunks[i]);
       }
@@ -7493,222 +7999,107 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
     }
   };
 
-  // src/audio/music.js
-  var NOTES = [261.6, 293.7, 329.6, 392, 440, 523.3, 587.3];
-  var Music = class {
-    #synth;
-    #nextNoteAt = 0;
-    /** Recebe o sintetizador que faz os sons. */
-    constructor(synth2) {
-      this.#synth = synth2;
-    }
-    /** Toca a próxima nota, se já for hora. `daylight` vai de 0 (noite) a 1 (dia). */
-    update(daylight) {
-      const synth2 = this.#synth;
-      if (!synth2.isOn || synth2.time < this.#nextNoteAt) return;
-      this.#nextNoteAt = synth2.time + random(0.35, 1.9);
-      const note = NOTES[Math.floor(random(7))] * (daylight < 0.3 ? 0.5 : 1);
-      synth2.tone({
-        from: note,
-        to: note * 0.997,
-        seconds: 1.6,
-        volume: 0.035,
-        wave: "triangle",
-        wobble: 4.5
-      });
-      if (random() < 0.3) {
-        synth2.tone({
-          from: note * 1.5,
-          to: note * 1.496,
-          seconds: 1.8,
-          volume: 0.022,
-          wobble: 5,
-          delay: 0.12
-        });
-      }
-    }
-  };
-
-  // src/audio/sound-effects.js
-  function createSoundEffects(synth2) {
-    const squish = (volume, frequency, seconds) => synth2.squish({ volume, frequency, seconds });
-    const tone = (from, to, seconds, volume, wave2, wobble, delay) => synth2.tone({ from, to, seconds, volume, wave: wave2, wobble, delay });
+  // src/save/world-format.js
+  var VERSION = 4;
+  var OLD_HOTBAR = [MOSS, CLAY, BASALT, LOG, PLANK, BRICK, GLASS, SPRING, BARREL, LANTERN];
+  function packItems({ inventory, craftingGrid, options }) {
+    if (options.freeMode) return inventory.counts.slice();
+    return inventory.counts.map((_, id) => craftingGrid.countWithGrid(id));
+  }
+  function packWorld(game2) {
+    const { world: world2, inventory, goals, survival, dayCycle, player } = game2;
     return {
-      // jogador
-      step: () => squish(0.16, 520, 0.1),
-      jump: () => tone(190, 420, 0.16, 0.12),
-      /** Queda no chão; `force` vai de 0 a 1. */
-      land(force) {
-        squish(0.3 * force, 420, 0.2);
-        tone(150, 70, 0.22, 0.22 * force, "sine", 14);
-      },
-      bounce: () => tone(170, 520, 0.38, 0.26, "triangle", 19),
-      goLimp() {
-        tone(480, 90, 0.55, 0.22, "triangle", 11);
-        squish(0.4, 500, 0.3);
-      },
-      standUp: () => tone(120, 520, 0.3, 0.18, "triangle", 16),
-      hurt() {
-        tone(330, 120, 0.25, 0.3, "triangle", 28);
-        squish(0.5, 700, 0.15);
-      },
-      collect: () => tone(620, 1150, 0.09, 0.09),
-      eat() {
-        tone(620, 1150, 0.09, 0.09);
-        squish(0.4, 900, 0.2);
-      },
-      // blocos e itens
-      scrape: () => squish(0.2, 650, 0.09),
-      pop() {
-        squish(0.4, 1100, 0.12);
-        tone(300, 760, 0.11, 0.2);
-      },
-      place() {
-        squish(0.35, 600, 0.13);
-        tone(420, 210, 0.14, 0.18);
-      },
-      hit() {
-        squish(0.4, 850, 0.13);
-        tone(520, 260, 0.2, 0.14, "triangle", 24);
-      },
-      putInGrid: () => squish(0.15, 700, 0.07),
-      craft() {
-        [523, 659, 784].forEach(
-          (note, i) => tone(note, note * 1.01, 0.18, 0.12, "triangle", 0, i * 0.07)
-        );
-      },
-      fuse: () => squish(0.3, 3800, 0.5),
-      explode() {
-        squish(1.3, 320, 0.9);
-        tone(120, 32, 0.9, 0.8, "sine", 7);
-        tone(700, 120, 0.4, 0.2, "triangle", 20);
-      },
-      softLand: () => squish(0.15, 500, 0.12),
-      // bichos e inimigos
-      critterHop: () => tone(random(330, 560), random(600, 800), 0.12, 0.05, "triangle", 18),
-      spikeHop: () => tone(random(150, 230), random(90, 120), 0.16, 0.07, "sawtooth", 26),
-      stickyHop: () => tone(random(300, 380), random(180, 220), 0.16, 0.07, "sawtooth", 26),
-      stickyBite: () => squish(0.35, 420, 0.2),
-      spit() {
-        squish(0.4, 480, 0.2);
-        tone(260, 110, 0.2, 0.16, "triangle", 20);
-      },
-      globSplat: () => squish(0.25, 600, 0.14),
-      mothDive: () => tone(700, 380, 0.35, 0.1, "triangle", 30),
-      rollerWarning: () => tone(90, 150, 0.8, 0.16, "square", 22),
-      rollerCharge: () => tone(110, 240, 0.5, 0.2, "sawtooth", 14),
-      golemHop: () => tone(80, 55, 0.3, 0.25, "sawtooth", 12),
-      golemStomp: () => tone(70, 34, 0.5, 0.5, "sine", 9)
+      seed: world2.seed,
+      e: world2.exportEdits(),
+      v: VERSION,
+      inv: packItems(game2),
+      dur: inventory.usesLeft,
+      goal: goals.completed,
+      hot: inventory.hotbar.slice(),
+      hp: survival.health,
+      night: dayCycle.nights,
+      day: dayCycle.time,
+      p: [player.x, player.y, player.z, player.yaw, player.pitch]
     };
   }
+  function unpackOldItems(saved, { inventory }) {
+    OLD_HOTBAR.forEach((id, slot) => {
+      inventory.hotbar[slot] = inventory.counts[id] > 0 ? id : 0;
+    });
+    for (let tier = 1; tier <= (saved.tool || 0); tier++) inventory.give(toolId(PICKAXE, tier));
+  }
+  function unpackWorld(saved, game2) {
+    const { world: world2, inventory, goals, survival, dayCycle, player, limbs } = game2;
+    world2.importEdits(saved.e);
+    saved.inv?.forEach((count, id) => inventory.counts[id] = count || 0);
+    if (saved.v === VERSION) {
+      goals.completed = saved.goal || 0;
+      inventory.usesLeft = saved.dur || {};
+      saved.hot.forEach((id, slot) => inventory.hotbar[slot] = id);
+    } else {
+      unpackOldItems(saved, game2);
+    }
+    survival.health = saved.hp || 20;
+    dayCycle.nights = saved.night || 0;
+    dayCycle.time = saved.day || 0.12;
+    [player.x, player.y, player.z, player.yaw, player.pitch] = saved.p;
+    if (![player.x, player.y, player.z].every(isFinite)) placeAtSpawn(player, limbs, world2);
+    limbs.snap();
+  }
 
-  // src/audio/synth.js
-  var SILENCE = 1e-4;
-  var Synth = class {
-    #context = null;
-    #output = null;
-    #noise = null;
-    /**
-     * Liga o som. O navegador só permite isso depois de um clique do jogador.
-     * Se o navegador não tiver som, o jogo segue mudo.
-     */
-    start(volume) {
-      if (this.#context) {
-        this.#context.resume();
-        return;
-      }
-      try {
-        this.#context = new (window.AudioContext || window.webkitAudioContext)();
-        this.#output = this.#context.createGain();
-        this.#output.gain.value = volume;
-        const limiter = this.#context.createDynamicsCompressor();
-        this.#output.connect(limiter).connect(this.#context.destination);
-        this.#noise = this.#createNoise();
-      } catch {
-        this.#context = null;
-      }
+  // src/save/save-game.js
+  var STORAGE_KEY2 = "jellycraft.world";
+  var SaveGame = class {
+    /** Mundo guardado, ou `null` se ainda não há nenhum. */
+    saved = readStored(STORAGE_KEY2);
+    /** Algo mudou desde a última vez que gravou. */
+    isDirty = false;
+    /** O jogador já entrou no jogo desde que abriu a página. */
+    hasPlayed = false;
+    /** Semente do mundo guardado; `undefined` se não houver. */
+    get seed() {
+      return this.saved?.seed;
     }
-    /** Diz se o som está ligado. */
-    get isOn() {
-      return this.#context !== null;
+    /** Nada guardado e nada jogado: é a primeira visita. */
+    get isFirstVisit() {
+      return !this.saved && !this.hasPlayed;
     }
-    /** Relógio do som, em segundos. */
-    get time() {
-      return this.#context.currentTime;
+    /** Criar um mundo novo apagaria alguma coisa. */
+    hasSomethingToLose({ world: world2 }) {
+      return Boolean(this.saved || this.isDirty || world2.edits.size);
     }
-    /** Muda o volume geral, de 0 a 1. */
-    setVolume(volume) {
-      if (this.#output) this.#output.gain.value = volume;
+    /** Continua o mundo guardado; devolve `false` se não havia nenhum. */
+    restore(game2) {
+      if (!this.saved) return false;
+      unpackWorld(this.saved, game2);
+      return true;
     }
-    /** Um segundo de chiado, usado como matéria-prima dos sons molhados. */
-    #createNoise() {
-      const buffer = this.#context.createBuffer(
-        1,
-        this.#context.sampleRate,
-        this.#context.sampleRate
-      );
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
-      return buffer;
+    /** Grava o mundo, com os blocos que estavam caindo já no lugar. */
+    store(game2) {
+      if (!this.isDirty && this.isFirstVisit) return;
+      game2.fallingBlocks.settle();
+      this.saved = packWorld(game2);
+      writeStored(STORAGE_KEY2, this.saved);
+      this.isDirty = false;
     }
-    /**
-     * Toca uma nota que escorrega de um tom a outro.
-     * `wobble` é quantas vezes por segundo ela treme; `delay` atrasa o começo.
-     */
-    tone({ from, to, seconds, volume, wave: wave2 = "sine", wobble = 0, delay = 0 }) {
-      if (!this.#context) return;
-      const start = this.#context.currentTime + delay;
-      const end = start + seconds;
-      const oscillator = this.#context.createOscillator();
-      const gain = this.#context.createGain();
-      oscillator.type = wave2;
-      oscillator.frequency.setValueAtTime(from, start);
-      oscillator.frequency.exponentialRampToValueAtTime(to, end);
-      if (wobble) this.#addWobble(oscillator, from, wobble, start, end);
-      gain.gain.setValueAtTime(SILENCE, start);
-      gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
-      gain.gain.exponentialRampToValueAtTime(SILENCE, end);
-      oscillator.connect(gain).connect(this.#output);
-      oscillator.start(start);
-      oscillator.stop(end + 0.02);
-    }
-    /** Faz o tom de uma nota tremer. */
-    #addWobble(oscillator, frequency, wobble, start, end) {
-      const shaker = this.#context.createOscillator();
-      const amount = this.#context.createGain();
-      shaker.frequency.value = wobble;
-      amount.gain.value = frequency * 0.18;
-      shaker.connect(amount).connect(oscillator.frequency);
-      shaker.start(start);
-      shaker.stop(end);
-    }
-    /** Toca um chiado curto de gelatina; `frequency` maior soa mais fino. */
-    squish({ volume = 0.3, frequency = 700, seconds = 0.14 } = {}) {
-      if (!this.#context) return;
-      const start = this.#context.currentTime;
-      const source = this.#context.createBufferSource();
-      const filter = this.#context.createBiquadFilter();
-      const gain = this.#context.createGain();
-      source.buffer = this.#noise;
-      filter.type = "bandpass";
-      filter.Q.value = 3;
-      filter.frequency.setValueAtTime(frequency * random(0.8, 1.25), start);
-      filter.frequency.exponentialRampToValueAtTime(frequency * 0.35, start + seconds);
-      gain.gain.setValueAtTime(volume, start);
-      gain.gain.exponentialRampToValueAtTime(SILENCE, start + seconds);
-      source.connect(filter).connect(gain).connect(this.#output);
-      source.start(start, random(0.7));
-      source.stop(start + seconds);
+    /** O mundo guardado não vale mais; o próximo a ser gravado é outro. */
+    forget() {
+      this.saved = null;
+      this.isDirty = true;
     }
   };
+
+  // src/ui/dom.js
+  var byId = (id) => document.getElementById(id);
+  var setShown = (element, isShown) => element.classList.toggle("hide", !isShown);
 
   // src/ui/icons.js
   var SIZE2 = 12;
   var WOOD = ITEMS[ROD].color;
   var DARK_WOOD = "#7d6249";
   var colorOf = (id) => ITEMS[id].color;
-  function createDots(seed) {
-    let state = seed;
+  function createDots(seed2) {
+    let state = seed2;
     return () => (state = state * 16807 % 2147483647) / 2147483647;
   }
   function drawStick2(rect, length) {
@@ -7821,538 +8212,574 @@ precision highp float;precision highp int;precision highp sampler3D;precision hi
   function itemIcon(id) {
     if (!id) return "none";
     if (cache.has(id)) return cache.get(id);
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = SIZE2;
-    const pen = canvas.getContext("2d");
+    const canvas2 = document.createElement("canvas");
+    canvas2.width = canvas2.height = SIZE2;
+    const pen = canvas2.getContext("2d");
     drawItem((x, y, width, height, color) => {
       pen.fillStyle = color;
       pen.fillRect(x, y, width, height);
     }, id);
-    const icon = `url(${canvas.toDataURL()}) 0 0/100% 100% no-repeat`;
+    const icon = `url(${canvas2.toDataURL()}) 0 0/100% 100% no-repeat`;
     cache.set(id, icon);
     return icon;
   }
 
-  // src/main.js
-  var synth = new Synth();
-  var sfx = createSoundEffects(synth);
-  var music = new Music(synth);
-  var WORLD_KEY = "jellycraft.world";
-  var save = readStored(WORLD_KEY);
-  var saveDirty = false;
-  var options = new Options();
-  var game = createGame({ seed: save ? save.seed : Math.random() * 1e9 | 0, options });
-  var { events, clock, world, field, inventory, craftingGrid, dayCycle, goals, input } = game;
-  var { player, limbs, ragdoll, survival, entities, fallingBlocks } = game;
-  game.camera = new Camera(game);
-  exposeGame(game, () => ({ fps, chunks: world.chunks.size }));
-  var P = window.JellyCraft.P;
-  var bodies = entities.bodies;
-  var respawn = () => placeAtSpawn(player, limbs, world);
-  bindSounds(events, sfx, { player, clock });
-  events.on("progress:changed", () => saveDirty = true);
-  events.on("inventory:changed", drawHud);
-  events.on("tool:broken", ({ id }) => toast(ITEMS[id].name + " quebrou!"));
-  events.on("item:crafted", () => goals.update());
-  events.on("night:survived", () => toast("Amanheceu! As criaturas da noite derretem no sol."));
-  events.on("message", toast);
-  events.on("health:changed", stats);
-  events.on("workbench:opened", () => openBag(3));
-  events.on("player:hurt", () => {
-    $("ow").style.opacity = 0.55;
-    setTimeout(() => $("ow").style.opacity = 0, 120);
-  });
-  events.on("player:died", () => $("rag").classList.add("hide"));
-  events.on("ragdoll:started", () => $("rag").classList.remove("hide"));
-  events.on("ragdoll:stopped", () => $("rag").classList.add("hide"));
-  events.on("sap:hit", () => $("sap").style.opacity = 0.75);
-  events.on("sap:gone", () => $("sap").style.opacity = 0);
-  var $ = (id) => document.getElementById(id);
-  function showBoss() {
-    let boss = null;
-    for (const body of bodies)
-      if (body.species?.isBoss && isNear(body.center, player, 30)) boss = body;
-    $("boss").classList.toggle("hide", !boss);
-    if (boss) $("bossF").style.width = clamp(boss.health / boss.maxHealth, 0, 1) * 100 + "%";
+  // src/ui/item-view.js
+  var FULL_BAR = 76;
+  function wearColor(left) {
+    if (left > 0.5) return "#8fc14f";
+    return left > 0.2 ? "#f0b030" : "#e04a2c";
   }
-  var cv = $("gl");
-  var gl = cv.getContext("webgl2", { antialias: true, powerPreference: "high-performance" });
-  if (!gl) {
-    document.querySelector(".sub").textContent = "Seu navegador não tem WebGL2 ativo. Tente o Chrome, Edge ou Firefox atualizado.";
-    $("play").disabled = true;
-    throw new Error("sem webgl2");
-  }
-  var chunkRenderer = new ChunkRenderer(gl, new ChunkMesher(world));
-  var chunkLoader = new ChunkLoader(world, options, chunkRenderer);
-  var renderer = new Renderer(gl, game, chunkRenderer);
-  events.on("screen:shaken", (shaking) => game.camera.shake(shaking));
-  var hudBar = $("bar");
-  inventory.hotbar.forEach((id, i) => {
-    const s = document.createElement("div");
-    s.className = "slot";
-    s.innerHTML = `<i>${(i + 1) % 10}</i><div class="ico"></div><b></b><u></u>`;
-    hudBar.append(s);
-  });
-  var durCss = (id) => {
+  function wearStyle(id, { inventory, options }) {
     if (!isTool(id) || options.freeMode || !inventory.usesLeft[id]) return "";
-    const f = inventory.usesLeft[id] / maxUses(id);
-    return f >= 1 ? "" : `display:block;width:${f * 76}%;background:${f > 0.5 ? "#8fc14f" : f > 0.2 ? "#f0b030" : "#e04a2c"}`;
-  };
-  for (const k of ["hp"]) $(k).innerHTML = "<i></i>".repeat(10);
-  function stats() {
-    for (const k of ["hp"])
-      [...$(k).children].forEach(
-        (e, i) => e.style.setProperty("--f", clamp(P[k] - i * 2, 0, 2) * 50 + "%")
-      );
-    $("air").textContent = P.air < 11.5 ? "Fôlego " + Math.max(0, Math.ceil(P.air)) : "";
-    $("stats").style.display = options.freeMode ? "none" : "";
+    const left = inventory.condition(id);
+    if (left >= 1) return "";
+    return `display:block;width:${left * FULL_BAR}%;background:${wearColor(left)}`;
   }
-  function drawHud() {
-    stats();
-    [...hudBar.children].forEach((s, i) => {
-      const n = inventory.counts[inventory.hotbar[i]];
-      s.querySelector(".ico").style.background = itemIcon(inventory.hotbar[i]);
-      s.classList.toggle("on", i === inventory.selected);
-      s.querySelector("b").textContent = !inventory.hotbar[i] || isTool(inventory.hotbar[i]) && n < 2 ? "" : options.freeMode ? "∞" : n;
-      s.querySelector("u").style.cssText = durCss(inventory.hotbar[i]);
+  function itemCell(id, quantity, data, game2) {
+    const icon = `<div class="ico" style='background:${itemIcon(id)}'></div>`;
+    const count = quantity > 1 ? `<b>${quantity}</b>` : "";
+    return `<div class="cell" ${data}>${icon}${count}<u style="${wearStyle(id, game2)}"></u></div>`;
+  }
+
+  // src/ui/bag-screen.js
+  var LEFT_BUTTON2 = 0;
+  var RIGHT_BUTTON2 = 2;
+  var GHOST_OFFSET = 18;
+  var HIDDEN_ITEMS = [WATER, BEDROCK];
+  var BagScreen = class {
+    isOpen = false;
+    /** Item escolhido por último; é ele que vai para a grade ou para a barra. */
+    #picked = 0;
+    #isDragging = false;
+    #ghost = byId("ghost");
+    /** Usa o inventário, a grade, as opções, a vida (para comer) e os avisos. */
+    constructor({ inventory, craftingGrid, options, survival, events: events2 }) {
+      this.inventory = inventory;
+      this.craftingGrid = craftingGrid;
+      this.options = options;
+      this.survival = survival;
+      this.events = events2;
+      this.root = byId("bag");
+      this.root.addEventListener("pointerdown", (event) => this.#press(event));
+      addEventListener("pointermove", (event) => this.#moveGhost(event));
+      addEventListener("pointerup", (event) => this.#release(event));
+    }
+    /** Abre sem nada escolhido. */
+    open() {
+      this.#picked = 0;
+      this.isOpen = true;
+      this.draw();
+      setShown(this.root, true);
+    }
+    /** Fecha. */
+    close() {
+      this.isOpen = false;
+      setShown(this.root, false);
+    }
+    /** Redesenha tudo. */
+    draw() {
+      this.inventory.refresh();
+      this.#drawGrid();
+      this.#drawResult();
+      this.#drawItems();
+      this.#drawHotbar();
+      this.#drawRecipes();
+    }
+    /** Grade de montagem: 2 por 2 na mochila, 3 por 3 na bancada. */
+    #drawGrid() {
+      const { size, cells, isWorkbench } = this.craftingGrid;
+      byId("bagT").textContent = isWorkbench ? "Bancada" : "Mochila";
+      byId("grid").style.gridTemplateColumns = `repeat(${size},56px)`;
+      byId("grid").innerHTML = Array.from({ length: size * size }, (_, i) => {
+        const { id, count } = cells[i] ?? { id: 0, count: 0 };
+        return itemCell(id, count, `data-cell="${i}"`, this);
+      }).join("");
+    }
+    /** O que a grade faria agora. */
+    #drawResult() {
+      const recipe2 = this.craftingGrid.findRecipe();
+      byId("out").innerHTML = recipe2 ? itemCell(recipe2.output, recipe2.quantity, 'data-out="1"', this) : itemCell(0, 0, "", this);
+      byId("outN").textContent = recipe2 ? ITEMS[recipe2.output].name : "";
+    }
+    /** Todos os itens que o jogador tem; no modo livre, todos os que existem. */
+    #drawItems() {
+      const buttons = ITEMS.map((item, id) => {
+        const isListed = item && !HIDDEN_ITEMS.includes(id) && this.inventory.isAvailable(id);
+        return isListed ? this.#itemButton(id) : "";
+      });
+      byId("inv").innerHTML = buttons.join("") || "Vazia. Quebre um tronco para começar!";
+    }
+    /** Botão de um item da mochila. */
+    #itemButton(id) {
+      const selected = this.#picked === id ? " sel" : "";
+      const quantity = this.options.freeMode ? "∞" : this.inventory.counts[id];
+      const icon = `<div class="ico" style='background:${itemIcon(id)}'></div>`;
+      const label = `<span>${ITEMS[id].name} <b>${quantity}</b></span>`;
+      return `<button class="it${selected}" data-id="${id}">${icon}${label}</button>`;
+    }
+    /** Cópia da barra rápida, para onde dá para arrastar itens. */
+    #drawHotbar() {
+      const { hotbar, counts } = this.inventory;
+      byId("hb").innerHTML = hotbar.map((id, slot) => {
+        const quantity = this.options.freeMode ? 0 : counts[id];
+        return itemCell(id, quantity, `data-slot="${slot}"`, this);
+      }).join("");
+    }
+    /** Livro de receitas. */
+    #drawRecipes() {
+      byId("recs").replaceChildren(...RECIPES.map((recipe2) => this.#recipeButton(recipe2)));
+    }
+    /** Botão de uma receita: monta tudo na grade com um clique, se houver material. */
+    #recipeButton(recipe2) {
+      const button = document.createElement("button");
+      button.className = "rec";
+      button.disabled = !this.craftingGrid.canMake(recipe2);
+      const cells = recipe2.cells.map((id) => `<i style='background:${id ? itemIcon(id) : "#ffffff12"}'></i>`).join("");
+      const shape = `<div class="mini" style="grid-template-columns:repeat(${recipe2.width},14px)">${cells}</div>`;
+      const name = `${recipe2.quantity > 1 ? `${recipe2.quantity}x ` : ""}${ITEMS[recipe2.output].name}`;
+      const icon = `<div class="ico" style='background:${itemIcon(recipe2.output)}'></div>`;
+      button.innerHTML = `${shape}<div>${name}<small>${this.#recipeHelp(recipe2)}</small></div>${icon}`;
+      button.onclick = () => {
+        this.craftingGrid.fill(recipe2);
+        this.draw();
+      };
+      return button;
+    }
+    /** Materiais de uma receita, ou o aviso de que ela só cabe na bancada. */
+    #recipeHelp(recipe2) {
+      if (!this.craftingGrid.fits(recipe2)) return "Precisa da Bancada";
+      return Object.entries(ingredientsOf(recipe2)).map(([id, quantity]) => `${quantity} ${ITEMS[id].name}`).join(" + ");
+    }
+    /** Clique: escolhe um item, mexe na grade, cria o resultado ou troca a barra rápida. */
+    #press(event) {
+      const target = event.target.closest("[data-id],[data-cell],[data-out],[data-slot]");
+      if (!target) return;
+      const { id, cell, out, slot } = target.dataset;
+      if (id) this.#pickItem(Number(id), event.button);
+      else if (cell && event.button === RIGHT_BUTTON2) this.craftingGrid.take(Number(cell));
+      else if (cell) this.craftingGrid.put(Number(cell), this.#picked);
+      else if (out) this.craftingGrid.craft();
+      else this.#assignSlot(Number(slot));
+      event.preventDefault();
+      this.draw();
+    }
+    /** Escolhe um item e começa a arrastá-lo; na fruta, o botão direito come. */
+    #pickItem(id, button) {
+      this.#picked = id;
+      if (button === LEFT_BUTTON2) {
+        this.#isDragging = true;
+        this.#ghost.style.background = itemIcon(id);
+      }
+      if (id === FRUIT && button === RIGHT_BUTTON2) this.survival.eat();
+    }
+    /** Põe o item escolhido em um lugar da barra rápida. */
+    #assignSlot(slot) {
+      if (!this.#picked) return;
+      this.inventory.assignSlot(slot, this.#picked);
+      this.events.emit("slot:assigned");
+    }
+    /** O item arrastado segue o mouse. */
+    #moveGhost({ clientX, clientY }) {
+      if (!this.#isDragging) return;
+      const { style } = this.#ghost;
+      style.display = "block";
+      style.left = `${clientX - GHOST_OFFSET}px`;
+      style.top = `${clientY - GHOST_OFFSET}px`;
+    }
+    /** Solta o item arrastado na grade ou na barra rápida. */
+    #release({ clientX, clientY }) {
+      if (!this.#isDragging) return;
+      this.#isDragging = false;
+      this.#ghost.style.display = "none";
+      const under = document.elementFromPoint(clientX, clientY);
+      const target = under?.closest("[data-cell],[data-slot]");
+      if (!target || !this.isOpen) return;
+      const { cell, slot } = target.dataset;
+      if (cell) this.craftingGrid.put(Number(cell), this.#picked);
+      else this.#assignSlot(Number(slot));
+      this.draw();
+    }
+  };
+
+  // src/ui/hud.js
+  var HEARTS = 10;
+  var HEALTH_PER_HEART = 2;
+  var PLENTY_OF_AIR = 11.5;
+  var NAME_SECONDS = 1.4;
+  var Hud = class {
+    #bar = byId("bar");
+    #health = byId("hp");
+    #air = byId("air");
+    #stats = byId("stats");
+    #name = byId("name");
+    #nameTimer;
+    /** Lê o inventário, as opções e a vida. */
+    constructor({ inventory, options, survival }) {
+      this.inventory = inventory;
+      this.options = options;
+      this.survival = survival;
+      this.#health.innerHTML = "<i></i>".repeat(HEARTS);
+      inventory.hotbar.forEach((_, slot) => this.#addSlot((slot + 1) % 10));
+    }
+    /** Cria um lugar da barra rápida, com o número da tecla dele. */
+    #addSlot(key) {
+      const slot = document.createElement("div");
+      slot.className = "slot";
+      slot.innerHTML = `<i>${key}</i><div class="ico"></div><b></b><u></u>`;
+      this.#bar.append(slot);
+    }
+    /** Redesenha tudo. */
+    draw() {
+      this.drawStats();
+      this.inventory.hotbar.forEach((id, i) => this.#drawSlot(this.#bar.children[i], id, i));
+    }
+    /** Ícone, quantidade e desgaste de um lugar da barra. */
+    #drawSlot(slot, id, index) {
+      const { inventory } = this;
+      slot.querySelector(".ico").style.background = itemIcon(id);
+      slot.classList.toggle("on", index === inventory.selected);
+      slot.querySelector("b").textContent = this.#quantityText(id);
+      slot.querySelector("u").style.cssText = wearStyle(id, this);
+    }
+    /** Quantidade de um item; uma ferramenta sozinha não mostra número. */
+    #quantityText(id) {
+      const quantity = this.inventory.counts[id];
+      if (!id || isTool(id) && quantity < 2) return "";
+      return this.options.freeMode ? "∞" : quantity;
+    }
+    /** Redesenha só a vida e o fôlego. */
+    drawStats() {
+      const { health, air } = this.survival;
+      [...this.#health.children].forEach((heart, i) => {
+        const filled = clamp(health - i * HEALTH_PER_HEART, 0, HEALTH_PER_HEART);
+        heart.style.setProperty("--f", `${filled / HEALTH_PER_HEART * 100}%`);
+      });
+      this.#air.textContent = air < PLENTY_OF_AIR ? `Fôlego ${Math.max(0, Math.ceil(air))}` : "";
+      this.#stats.style.display = this.options.freeMode ? "none" : "";
+    }
+    /** Mostra por um instante o nome do item escolhido. */
+    showItemName() {
+      const id = this.inventory.selectedItem;
+      this.#name.textContent = id ? ITEMS[id].name : "";
+      this.#name.style.opacity = 1;
+      clearTimeout(this.#nameTimer);
+      this.#nameTimer = setTimeout(() => this.#name.style.opacity = 0, NAME_SECONDS * 1e3);
+    }
+  };
+
+  // src/ui/interface-bindings.js
+  function bindInterface(events2, { hud: hud2, toast: toast2, effects: effects2, screens: screens2 }) {
+    events2.on("message", (text) => toast2.show(text));
+    events2.on("tool:broken", ({ id }) => toast2.show(`${ITEMS[id].name} quebrou!`));
+    events2.on(
+      "night:survived",
+      () => toast2.show("Amanheceu! As criaturas da noite derretem no sol.")
+    );
+    events2.on("inventory:changed", () => hud2.draw());
+    events2.on("health:changed", () => hud2.drawStats());
+    events2.on("workbench:opened", () => screens2.openWorkbench());
+    events2.on("player:hurt", () => effects2.flashHurt());
+    events2.on("player:died", () => effects2.showLimpHelp(false));
+    events2.on("ragdoll:started", () => effects2.showLimpHelp(true));
+    events2.on("ragdoll:stopped", () => effects2.showLimpHelp(false));
+    events2.on("sap:hit", () => effects2.showSap(true));
+    events2.on("sap:gone", () => effects2.showSap(false));
+  }
+
+  // src/ui/menu.js
+  var TITLE = "Jelly Craft";
+  var TITLE_COLORS = ["#e2954a", "#d9c08c", "#c9503a", "#7fb0a8", "#8a9bbf"];
+  var CONFIRM_MS = 3500;
+  var SLIDERS = { oWob: "wob", oRd: "rd", oSens: "sens", oVol: "vol" };
+  var SWITCHES = { oSh: "sh", oInf: "inf", oPx: "px" };
+  function showMissingWebGL() {
+    document.querySelector(".sub").textContent = "Seu navegador não tem WebGL2 ativo. Tente o Chrome, Edge ou Firefox atualizado.";
+    byId("play").disabled = true;
+  }
+  function drawTitle() {
+    [...TITLE].forEach((letter, i) => {
+      const span = document.createElement("span");
+      span.textContent = letter === " " ? " " : letter;
+      span.style.color = TITLE_COLORS[i % TITLE_COLORS.length];
+      span.style.animationDelay = `${-i * 0.17}s`;
+      byId("title").append(span);
     });
   }
-  var nameT;
-  function select(i) {
-    inventory.select(i);
-    inventory.refresh();
-    $("name").textContent = inventory.hotbar[inventory.selected] ? ITEMS[inventory.hotbar[inventory.selected]].name : "";
-    $("name").style.opacity = 1;
-    clearTimeout(nameT);
-    nameT = setTimeout(() => $("name").style.opacity = 0, 1400);
-  }
-  var toastT;
-  function toast(t) {
-    $("toast").textContent = t;
-    $("toast").style.opacity = 1;
-    clearTimeout(toastT);
-    toastT = setTimeout(() => $("toast").style.opacity = 0, 3200);
-  }
-  function setSlot(i) {
-    if (!pick) return;
-    inventory.assignSlot(i, pick);
-    events.emit("slot:assigned");
-  }
-  function bagUI() {
-    inventory.refresh();
-    const cell = (id, n, at) => `<div class="cell" ${at}><div class="ico" style='background:${itemIcon(id)}'></div>${n > 1 ? `<b>${n}</b>` : ""}<u style="${durCss(id)}"></u></div>`;
-    $("bagT").textContent = craftingGrid.isWorkbench ? "Bancada" : "Mochila";
-    $("grid").style.gridTemplateColumns = `repeat(${craftingGrid.size},56px)`;
-    let h = "";
-    for (let i = 0; i < craftingGrid.size * craftingGrid.size; i++)
-      h += cell(
-        craftingGrid.cells[i] ? craftingGrid.cells[i].id : 0,
-        craftingGrid.cells[i] ? craftingGrid.cells[i].count : 0,
-        `data-cell="${i}"`
-      );
-    $("grid").innerHTML = h;
-    const m = craftingGrid.findRecipe();
-    $("out").innerHTML = m ? cell(m.output, m.quantity, 'data-out="1"') : cell(0, 0, "");
-    $("outN").textContent = m ? ITEMS[m.output].name : "";
-    h = "";
-    for (let id = 1; id < 36; id++) {
-      if (!ITEMS[id] || id === WATER || id === BEDROCK || !options.freeMode && !inventory.counts[id])
-        continue;
-      h += `<button class="it${pick === id ? " sel" : ""}" data-id="${id}"><div class="ico" style='background:${itemIcon(id)}'></div><span>${ITEMS[id].name} <b>${options.freeMode ? "∞" : inventory.counts[id]}</b></span></button>`;
-    }
-    $("inv").innerHTML = h || "Vazia. Quebre um tronco para começar!";
-    $("hb").innerHTML = inventory.hotbar.map((id, i) => cell(id, options.freeMode ? 0 : inventory.counts[id], `data-slot="${i}"`)).join("");
-    $("recs").innerHTML = "";
-    for (const r of RECIPES) {
-      const big = !craftingGrid.fits(r), nd = ingredientsOf(r), d = document.createElement("button");
-      d.className = "rec";
-      d.disabled = !craftingGrid.canMake(r);
-      d.innerHTML = `<div class="mini" style="grid-template-columns:repeat(${r.width},14px)">${r.cells.map((id) => `<i style='background:${id ? itemIcon(id) : "#ffffff12"}'></i>`).join("")}</div><div>${r.quantity > 1 ? r.quantity + "x " : ""}${ITEMS[r.output].name}<small>${big ? "Precisa da Bancada" : Object.entries(nd).map(([i, q]) => q + " " + ITEMS[i].name).join(" + ")}</small></div><div class="ico" style='background:${itemIcon(r.output)}'></div>`;
-      d.onclick = () => {
-        craftingGrid.fill(r);
-        bagUI();
+  function connectOptions({ options, inventory, field }, synth2) {
+    for (const [id, name] of Object.entries(SLIDERS)) {
+      const slider = byId(id);
+      slider.value = options.values[name];
+      slider.oninput = () => {
+        options.change(name, Number(slider.value));
+        if (name === "vol") synth2.setVolume(options.volume);
+        field.wakeFor(2);
       };
-      $("recs").append(d);
     }
-  }
-  var drag = 0;
-  var ghost = $("ghost");
-  $("bag").addEventListener("pointerdown", (e) => {
-    const t = e.target.closest("[data-id],[data-cell],[data-out],[data-slot]");
-    if (!t) return;
-    const d = t.dataset;
-    if (d.id) {
-      pick = +d.id;
-      if (e.button === 0) {
-        drag = pick;
-        ghost.style.background = itemIcon(pick);
-      }
-      if (pick === FRUIT && e.button === 2) survival.eat();
-    } else if (d.cell) e.button === 2 ? craftingGrid.take(+d.cell) : craftingGrid.put(+d.cell, pick);
-    else if (d.out) craftingGrid.craft();
-    else setSlot(+d.slot);
-    e.preventDefault();
-    bagUI();
-  });
-  addEventListener("pointermove", (e) => {
-    if (!drag) return;
-    ghost.style.display = "block";
-    ghost.style.left = e.clientX - 18 + "px";
-    ghost.style.top = e.clientY - 18 + "px";
-  });
-  addEventListener("pointerup", (e) => {
-    if (!drag) return;
-    drag = 0;
-    ghost.style.display = "none";
-    const el = document.elementFromPoint(e.clientX, e.clientY), t = el && el.closest("[data-cell],[data-slot]");
-    if (!t || !bagOpen) return;
-    if (t.dataset.cell) craftingGrid.put(+t.dataset.cell, pick);
-    else setSlot(+t.dataset.slot);
-    bagUI();
-  });
-  [..."Jelly Craft"].forEach((c, i) => {
-    const s = document.createElement("span");
-    s.textContent = c === " " ? " " : c;
-    s.style.color = ["#e2954a", "#d9c08c", "#c9503a", "#7fb0a8", "#8a9bbf"][i % 5];
-    s.style.animationDelay = -i * 0.17 + "s";
-    $("title").append(s);
-  });
-  for (const [id, k] of [
-    ["oWob", "wob"],
-    ["oRd", "rd"],
-    ["oSens", "sens"],
-    ["oVol", "vol"]
-  ]) {
-    $(id).value = options.values[k];
-    $(id).oninput = (e) => {
-      options.change(k, +e.target.value);
-      if (k === "vol") synth.setVolume(options.volume);
-      field.wakeFor(2);
-    };
-  }
-  for (const [id, k] of [
-    ["oSh", "sh"],
-    ["oInf", "inf"],
-    ["oPx", "px"]
-  ]) {
-    $(id).checked = options.values[k];
-    $(id).onchange = (e) => {
-      options.change(k, e.target.checked);
-      inventory.refresh();
-    };
-  }
-  $("oGrav").value = options.blockGravity;
-  $("oGrav").onchange = (e) => {
-    options.change("grav", +e.target.value);
-  };
-  var lockT = -1e4;
-  var pick = 0;
-  var running = false;
-  var noLock = false;
-  var bagOpen = false;
-  var tips = 0;
-  var locking = false;
-  function clearInput() {
-    input.clear();
-  }
-  function play() {
-    craftingGrid.returnItems();
-    synth.start(options.volume);
-    running = true;
-    bagOpen = false;
-    $("menu").classList.add("hide");
-    $("bag").classList.add("hide");
-    $("hud").classList.remove("hide");
-    clearInput();
-    inventory.refresh();
-    lock();
-    if (document.activeElement) document.activeElement.blur();
-    if (!tips) {
-      tips = 1;
-      [
-        ["Tudo aqui é mole. Aperte R para virar ragdoll!", 600],
-        ["Bloco sem nada embaixo cai. Cuidado com o que está em cima de você!", 5200],
-        ["À noite aparecem criaturas perigosas. Junte material e faça um abrigo.", 1e4]
-      ].forEach(([t, d]) => setTimeout(() => running && toast(t), d));
+    for (const [id, name] of Object.entries(SWITCHES)) {
+      const checkbox = byId(id);
+      checkbox.checked = options.values[name];
+      checkbox.onchange = () => {
+        options.change(name, checkbox.checked);
+        inventory.refresh();
+      };
     }
+    const gravity = byId("oGrav");
+    gravity.value = options.blockGravity;
+    gravity.onchange = () => options.change("grav", Number(gravity.value));
   }
-  function lock() {
-    noLock = false;
-    locking = true;
-    const fail = () => {
-      locking = false;
-      noLock = true;
+  function connectNewWorldButton(hasSomethingToLose, onNewWorld) {
+    const button = byId("fresh");
+    const forgetQuestion = () => {
+      delete button.dataset.ok;
+      button.textContent = "Novo mundo";
     };
-    try {
-      const r = cv.requestPointerLock();
-      if (r && r.then) r.then(() => locking = false, fail);
-    } catch (e) {
-      fail();
-    }
-  }
-  function pause() {
-    craftingGrid.returnItems();
-    running = false;
-    clearInput();
-    $("hud").classList.add("hide");
-    $("bag").classList.add("hide");
-    $("menu").classList.remove("hide");
-    $("play").textContent = "Continuar";
-    doSave();
-    if (document.pointerLockElement) document.exitPointerLock();
-  }
-  function openBag(n = 2) {
-    craftingGrid.size = n === 3 ? 3 : 2;
-    goals.update();
-    pick = 0;
-    running = false;
-    bagOpen = true;
-    clearInput();
-    bagUI();
-    $("bag").classList.remove("hide");
-    if (document.pointerLockElement) document.exitPointerLock();
-  }
-  $("play").onclick = play;
-  $("closeBag").onclick = play;
-  $("fresh").onclick = () => {
-    const b = $("fresh");
-    if (save || saveDirty || world.edits.size) {
-      if (!b.dataset.ok) {
-        b.dataset.ok = 1;
-        b.textContent = "Apagar o mundo atual?";
-        setTimeout(() => {
-          delete b.dataset.ok;
-          b.textContent = "Novo mundo";
-        }, 3500);
+    button.onclick = () => {
+      if (hasSomethingToLose() && !button.dataset.ok) {
+        button.dataset.ok = 1;
+        button.textContent = "Apagar o mundo atual?";
+        setTimeout(forgetQuestion, CONFIRM_MS);
         return;
       }
-    }
-    delete b.dataset.ok;
-    b.textContent = "Novo mundo";
-    const seed = Math.random() * 1e9 | 0;
-    inventory.reset();
-    goals.completed = 0;
-    craftingGrid.cells = [];
-    P.hp = 20;
-    P.dead = 0;
-    P.air = 12;
-    P.fly = false;
-    save = null;
-    for (const c of world.chunks.values()) {
-      chunkRenderer.discard(c);
-    }
-    world.startOver(seed);
-    entities.clear();
-    game.sapBalls.clear();
-    game.particles.clear();
-    game.waterFlow.clear();
-    fallingBlocks.clear();
-    P.stuck = null;
-    P.slow = 0;
-    $("sap").style.opacity = 0;
-    if (P.rag) ragdoll.stop();
-    dayCycle.reset();
-    respawn();
-    field.reset();
-    saveDirty = true;
-    play();
-  };
-  document.addEventListener("pointerlockchange", () => {
-    if (document.pointerLockElement) {
-      lockT = performance.now();
-      locking = false;
-      noLock = false;
-      if (!running) document.exitPointerLock();
-    } else if (running && !noLock && !locking) pause();
-  });
-  document.addEventListener("pointerlockerror", () => {
-    locking = false;
-    noLock = true;
-  });
-  addEventListener("mousemove", (e) => {
-    if (!running || locking) return;
-    if (!document.pointerLockElement && !noLock) return;
-    if (performance.now() - lockT < 90 || Math.abs(e.movementX) > 400 || Math.abs(e.movementY) > 400)
-      return;
-    const k = 23e-4 * options.mouseSensitivity;
-    P.yaw -= clamp(e.movementX, -250, 250) * k;
-    P.pitch = clamp(P.pitch - clamp(e.movementY, -250, 250) * k, -1.55, 1.55);
-  });
-  cv.addEventListener("mousedown", (e) => {
-    if (!running) return;
-    if (!document.pointerLockElement && noLock) lock();
-    if (e.button === 0) {
-      input.leftButton = true;
-      game.hands.readyToHit();
-    }
-    if (e.button === 2 && !P.rag) {
-      input.rightButton = true;
-      game.aim.update();
-      game.hands.use();
-    }
-  });
-  addEventListener("mouseup", (e) => {
-    if (e.button === 0) input.leftButton = false;
-    if (e.button === 2) input.rightButton = false;
-  });
-  addEventListener("contextmenu", (e) => e.preventDefault());
-  addEventListener(
-    "wheel",
-    (e) => {
-      if (running) select(inventory.selected + (e.deltaY > 0 ? 1 : -1));
-    },
-    { passive: true }
-  );
-  addEventListener("keydown", (e) => {
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.code === "KeyE" && !e.repeat) {
-      if (running) openBag();
-      else if (bagOpen) play();
-      return;
-    }
-    if (e.code === "Escape") {
-      if (running) pause();
-      else if (bagOpen) {
-        bagOpen = false;
-        pause();
-      }
-      return;
-    }
-    if (!running) return;
-    if (/^(Space|Arrow|Digit|Key|Tab|Shift|Slash|Quote)/.test(e.code)) e.preventDefault();
-    input.keys[e.code] = true;
-    if (e.repeat) return;
-    if (e.code.startsWith("Digit")) select((+e.code[5] + 9) % 10);
-    if (e.code === "KeyF") survival.eat();
-    if (e.code === "Space") {
-      if (options.freeMode && !P.rag && clock.time - (P.sp || -9) < 0.32) {
-        P.fly = !P.fly;
-        P.vy = 0;
-        P.sp = -9;
-      } else P.sp = clock.time;
-    }
-    if (e.code === "KeyR" && !P.dead) {
-      if (P.rag) ragdoll.stop();
-      else ragdoll.start();
-    }
-    if (e.code === "KeyV") {
-      game.camera.toggleView();
-    }
-    if (e.code === "KeyQ") game.hands.throwBlock();
-  });
-  addEventListener("keyup", (e) => {
-    input.keys[e.code] = false;
-  });
-  addEventListener("blur", () => {
-    clearInput();
-  });
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      doSave();
-      if (running) pause();
-    }
-  });
-  addEventListener("pagehide", doSave);
-  function doSave() {
-    if (!saveDirty && !save && !tips) return;
-    fallingBlocks.settle();
-    save = {
-      seed: world.seed,
-      e: world.exportEdits(),
-      v: 4,
-      inv: inventory.counts.map(
-        (v, i) => craftingGrid.cells.reduce(
-          (a, g) => a + (g && g.id === i && !options.freeMode ? g.count : 0),
-          v
-        )
-      ),
-      dur: inventory.usesLeft,
-      goal: goals.completed,
-      hot: inventory.hotbar.slice(),
-      hp: P.hp,
-      night: dayCycle.nights,
-      day: dayCycle.time,
-      p: [P.x, P.y, P.z, P.yaw, P.pitch]
+      forgetQuestion();
+      onNewWorld();
     };
-    writeStored(WORLD_KEY, save);
-    saveDirty = false;
   }
-  if (save) {
-    world.importEdits(save.e);
-    if (save.inv) {
-      save.inv.forEach((v, i) => inventory.counts[i] = v || 0);
+  function connectMenu(game2, synth2, { onPlay, onNewWorld, hasSomethingToLose }) {
+    drawTitle();
+    connectOptions(game2, synth2);
+    byId("play").onclick = onPlay;
+    connectNewWorldButton(hasSomethingToLose, onNewWorld);
+  }
+
+  // src/ui/screen-effects.js
+  var FLASH_MS = 120;
+  var ScreenEffects = class {
+    #hurt = byId("ow");
+    #sap = byId("sap");
+    #water = byId("water");
+    #limpHelp = byId("rag");
+    /** Pisca vermelho quando o jogador se machuca. */
+    flashHurt() {
+      this.#hurt.style.opacity = 0.55;
+      setTimeout(() => this.#hurt.style.opacity = 0, FLASH_MS);
     }
-    if (save.v === 4) {
-      goals.completed = save.goal || 0;
-      inventory.usesLeft = save.dur || {};
-      save.hot.forEach((v, i) => inventory.hotbar[i] = v);
-    } else {
-      [1, 2, 3, 5, 17, 18, 7, 8, 9, 10].forEach(
-        (v, i) => inventory.hotbar[i] = inventory.counts[v] > 0 ? v : 0
+    /** Suja a tela de seiva, ou limpa. */
+    showSap(isShown) {
+      this.#sap.style.opacity = isShown ? 0.75 : 0;
+    }
+    /** Deixa a tela azul com a cabeça dentro da água. */
+    showWater(isShown) {
+      this.#water.style.opacity = isShown ? 1 : 0;
+    }
+    /** Explica as teclas de quem está com o corpo mole. */
+    showLimpHelp(isShown) {
+      setShown(this.#limpHelp, isShown);
+    }
+  };
+
+  // src/ui/screens.js
+  var TIPS = [
+    ["Tudo aqui é mole. Aperte R para virar ragdoll!", 600],
+    ["Bloco sem nada embaixo cai. Cuidado com o que está em cima de você!", 5200],
+    ["À noite aparecem criaturas perigosas. Junte material e faça um abrigo.", 1e4]
+  ];
+  var Screens = class {
+    /** O jogo está rolando; falso no menu e na mochila. */
+    isPlaying = false;
+    #menu = byId("menu");
+    #hud = byId("hud");
+    #playButton = byId("play");
+    /** Recebe a partida e o que precisa ser avisado quando a tela muda. */
+    constructor({ game: game2, bag: bag2, toast: toast2, synth: synth2, pointerLock: pointerLock2, saveGame: saveGame2 }) {
+      this.game = game2;
+      this.bag = bag2;
+      this.toast = toast2;
+      this.synth = synth2;
+      this.pointerLock = pointerLock2;
+      this.saveGame = saveGame2;
+      byId("closeBag").onclick = () => this.play();
+    }
+    /** Salva quando o jogador troca de aba ou fecha a página. */
+    watchPage() {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) return;
+        this.saveGame.store(this.game);
+        if (this.isPlaying) this.pause();
+      });
+      addEventListener("pagehide", () => this.saveGame.store(this.game));
+    }
+    /** Começa ou volta a jogar. */
+    play() {
+      const { game: game2 } = this;
+      game2.craftingGrid.returnItems();
+      this.synth.start(game2.options.volume);
+      this.isPlaying = true;
+      setShown(this.#menu, false);
+      this.bag.close();
+      setShown(this.#hud, true);
+      game2.input.clear();
+      game2.inventory.refresh();
+      this.pointerLock.request();
+      document.activeElement?.blur();
+      if (!this.saveGame.hasPlayed) this.#showTips();
+      this.saveGame.hasPlayed = true;
+    }
+    /** Agenda as dicas; elas não aparecem com o jogo parado. */
+    #showTips() {
+      for (const [text, delay] of TIPS) {
+        setTimeout(() => this.isPlaying && this.toast.show(text), delay);
+      }
+    }
+    /** Para o jogo, salva e mostra o menu. */
+    pause() {
+      const { game: game2 } = this;
+      game2.craftingGrid.returnItems();
+      this.isPlaying = false;
+      game2.input.clear();
+      setShown(this.#hud, false);
+      this.bag.close();
+      setShown(this.#menu, true);
+      this.#playButton.textContent = "Continuar";
+      this.saveGame.store(game2);
+      this.pointerLock.release();
+    }
+    /** Abre a mochila com a grade pequena. */
+    openBag() {
+      this.#openBag(2);
+    }
+    /** Abre a mochila com a grade da bancada. */
+    openWorkbench() {
+      this.#openBag(WORKBENCH_SIZE);
+    }
+    /** Abre a mochila; o mundo fica parado enquanto isso. */
+    #openBag(gridSize) {
+      const { game: game2 } = this;
+      game2.craftingGrid.size = gridSize;
+      game2.goals.update();
+      this.isPlaying = false;
+      game2.input.clear();
+      this.bag.open();
+      this.pointerLock.release();
+    }
+  };
+
+  // src/ui/status.js
+  var BOSS_DISTANCE = 30;
+  var RING_LENGTH = 94.3;
+  var BossBar = class {
+    #bar = byId("boss");
+    #fill = byId("bossF");
+    /** Procura um chefe por perto e mostra a vida dele. */
+    update({ entities, player }) {
+      const nearby = entities.bodies.filter(
+        (body) => body.species?.isBoss && isNear(body.center, player, BOSS_DISTANCE)
       );
-      for (let t = 0; t < (save.tool || 0); t++) inventory.give(24 + t);
+      const boss = nearby[nearby.length - 1];
+      setShown(this.#bar, boss);
+      if (boss) this.#fill.style.width = `${clamp(boss.health / boss.maxHealth, 0, 1) * 100}%`;
     }
-    P.hp = save.hp || 20;
-    dayCycle.nights = save.night || 0;
-    dayCycle.time = save.day || 0.12;
-    [P.x, P.y, P.z, P.yaw, P.pitch] = save.p;
-    if (![P.x, P.y, P.z].every(isFinite)) respawn();
-    limbs.snap();
-  } else {
-    inventory.hotbar[9] = FRUIT;
-    respawn();
-  }
-  var last = performance.now();
-  var fps = 60;
-  var infoT = 0;
-  var saveT = 0;
-  function frame(now) {
-    requestAnimationFrame(frame);
-    let dt = Math.min((now - last) / 1e3, 0.05);
-    last = now;
-    if (dt <= 0) dt = 1e-3;
-    fps += (1 / dt - fps) * 0.05;
-    chunkLoader.update(player, running ? 6 : 12);
-    if (running) {
-      stepGame(game, dt);
-      showBoss();
-      music.update(dayCycle.daylight);
-      game.spawner.step(dt);
-      saveT += dt;
-      if (saveT > 12 && fallingBlocks.isIdle) {
-        saveT = 0;
-        if (saveDirty) doSave();
-      }
-      infoT -= dt;
-      if (infoT < 0) {
-        infoT = 0.3;
-        $("info").textContent = `${Math.round(fps)} fps · ${dayCycle.daylight > 0.5 ? "dia" : "noite"}, ${dayCycle.hour}h · x ${Math.floor(P.x)} y ${Math.floor(P.y)} z ${Math.floor(P.z)}` + (goals.currentText && !options.freeMode ? `
-Próximo: ${goals.currentText}` : "");
-        stats();
-        goals.update();
-      }
-      const r = $("ring");
-      r.setAttribute(
-        "opacity",
-        game.mining.progress > 0 && game.aim.block && game.aim.block.id !== BEDROCK ? 1 : 0
-      );
-      r.setAttribute("stroke-dashoffset", 94.3 * (1 - clamp(game.mining.progress, 0, 1)));
-    } else {
-      clock.advance(dt);
-      field.follow(P.x, P.y + 1, P.z);
-      if (random() < dt * 1.2)
-        field.push([P.x + random(-8, 8), P.y + random(-2, 2), P.z + random(-8, 8)], [0, -3, 0], 3, 2);
-      field.step(Math.min(dt, 0.0168));
-      if (!save && !tips) {
-        P.yaw += dt * 0.05;
-        P.pitch = -0.12;
-      }
+  };
+  var MiningRing = class {
+    #ring = byId("ring");
+    /** Mostra quanto falta para o bloco quebrar. */
+    update({ mining, aim }) {
+      const isBreaking = mining.progress > 0 && aim.block && aim.block.id !== BEDROCK;
+      this.#ring.setAttribute("opacity", isBreaking ? 1 : 0);
+      const left = 1 - clamp(mining.progress, 0, 1);
+      this.#ring.setAttribute("stroke-dashoffset", RING_LENGTH * left);
     }
-    renderer.render(dt, running);
-    $("water").style.opacity = renderer.isUnderwater ? 1 : 0;
+  };
+  var InfoPanel = class {
+    #element = byId("info");
+    /** Reescreve o texto. */
+    update({ dayCycle, player, goals, options }, fps) {
+      const { x, y, z } = player;
+      const time = `${dayCycle.daylight > 0.5 ? "dia" : "noite"}, ${dayCycle.hour}h`;
+      const place = `x ${Math.floor(x)} y ${Math.floor(y)} z ${Math.floor(z)}`;
+      const showGoal = goals.currentText && !options.freeMode;
+      const goal = showGoal ? `
+Próximo: ${goals.currentText}` : "";
+      this.#element.textContent = `${Math.round(fps)} fps · ${time} · ${place}${goal}`;
+    }
+  };
+
+  // src/ui/toast.js
+  var SECONDS_ON_SCREEN = 3.2;
+  var Toast = class {
+    #element = byId("toast");
+    #timer;
+    /** Mostra um texto. */
+    show(text) {
+      this.#element.textContent = text;
+      this.#element.style.opacity = 1;
+      clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => this.#element.style.opacity = 0, SECONDS_ON_SCREEN * 1e3);
+    }
+  };
+
+  // src/main.js
+  var canvas = byId("gl");
+  var gl = canvas.getContext("webgl2", { antialias: true, powerPreference: "high-performance" });
+  if (!gl) {
+    showMissingWebGL();
+    throw new Error("sem webgl2");
   }
-  inventory.refresh();
-  requestAnimationFrame(frame);
+  var saveGame = new SaveGame();
+  var seed = saveGame.saved ? saveGame.seed : pickSeed();
+  var game = createGame({ seed, options: new Options() });
+  var { events, world } = game;
+  game.camera = new Camera(game);
+  var synth = new Synth();
+  var chunkRenderer = new ChunkRenderer(gl, new ChunkMesher(world));
+  var chunkLoader = new ChunkLoader(world, game.options, chunkRenderer);
+  var renderer = new Renderer(gl, game, chunkRenderer);
+  var hud = new Hud(game);
+  var bag = new BagScreen(game);
+  var toast = new Toast();
+  var effects = new ScreenEffects();
+  var pointerLock = new PointerLock(canvas);
+  var screens = new Screens({ game, bag, toast, synth, pointerLock, saveGame });
+  new Controls({ canvas, game, screens, bag, hud, pointerLock });
+  function startNewWorld() {
+    const newSeed = pickSeed();
+    for (const chunk of world.chunks.values()) chunkRenderer.discard(chunk);
+    replaceWorld(game, newSeed);
+    effects.showSap(false);
+    saveGame.forget();
+    screens.play();
+  }
+  connectMenu(game, synth, {
+    onPlay: () => screens.play(),
+    onNewWorld: startNewWorld,
+    hasSomethingToLose: () => saveGame.hasSomethingToLose(game)
+  });
+  pointerLock.listen({ isWanted: () => screens.isPlaying, onLost: () => screens.pause() });
+  screens.watchPage();
+  bindSounds(events, createSoundEffects(synth), game);
+  events.on("progress:changed", () => saveGame.isDirty = true);
+  events.on("item:crafted", () => game.goals.update());
+  events.on("screen:shaken", (shaking) => game.camera.shake(shaking));
+  bindInterface(events, { hud, toast, effects, screens });
+  if (!saveGame.restore(game)) beginWorld(game);
+  var loop = new GameLoop({
+    game,
+    screens,
+    saveGame,
+    chunkLoader,
+    renderer,
+    music: new Music(synth),
+    ui: {
+      hud,
+      effects,
+      bossBar: new BossBar(),
+      miningRing: new MiningRing(),
+      infoPanel: new InfoPanel()
+    }
+  });
+  exposeGame(game, () => ({ fps: loop.fps, chunks: world.chunks.size }));
+  game.inventory.refresh();
+  loop.start();
 })();
 </script>
 </body>
