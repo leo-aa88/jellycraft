@@ -1,56 +1,41 @@
-import { addAliases } from './debug/aliases.js';
-import { Particles } from './physics/particles.js';
+import { bindSounds } from './audio/sound-bindings.js';
+import { exposeGame } from './debug/expose-game.js';
+import { SAP_COLOR } from './entities/sap-balls.js';
+import { createGame } from './game/create-game.js';
+import { stepGame } from './game/simulation.js';
 import { castRay } from './physics/raycast.js';
-import { SoftBody } from './physics/soft-body.js';
-import { SoftBodyPhysics } from './physics/soft-body-physics.js';
+import { EYE_HEIGHT } from './player/player.js';
+import { restDistance } from './player/limbs.js';
+import { placeAtSpawn } from './player/spawn.js';
 import { ChunkMesher, MAX_OPAQUE_FACES } from './render/chunk-mesher.js';
-import { FallingBlocks, FallingColumn } from './world/falling-blocks.js';
-import { WaterFlow } from './world/water-flow.js';
-import { GameClock } from './core/game-clock.js';
-import { Events } from './core/events.js';
-import { InputState } from './input/input-state.js';
-import { CraftingGrid, ingredientsOf } from './inventory/crafting-grid.js';
-import { Inventory } from './inventory/inventory.js';
-import { JellyField } from './physics/jelly-field.js';
-import { PointCollision } from './physics/point-collision.js';
-import { DayCycle } from './progress/day-cycle.js';
-import { GoalTracker } from './progress/goals.js';
+import { ingredientsOf } from './inventory/crafting-grid.js';
 import { Options } from './save/options.js';
 import { readStored, writeStored } from './save/storage.js';
-import { SEA_LEVEL, WORLD_HEIGHT } from './world/coords.js';
-import { World } from './world/world.js';
+import { WORLD_HEIGHT } from './world/coords.js';
 import { Music } from './audio/music.js';
 import { createSoundEffects } from './audio/sound-effects.js';
 import { Synth } from './audio/synth.js';
 import {
-  BLOCKS,
   isOre,
-  SOLID,
   MOSS,
   CLAY,
   BASALT,
-  LOG,
   LEAF,
-  SPRING,
   BARREL,
   LANTERN,
   WATER,
   BEDROCK,
   CRYSTAL,
-  BITUMEN,
-  AMBER,
   FROST,
-  WORKBENCH,
 } from './content/blocks.js';
-import { FRUIT, isBlock, ITEM_COLORS, ITEMS, ROD } from './content/items.js';
+import { FRUIT, ITEM_COLORS, ITEMS, ROD } from './content/items.js';
 import { RECIPES } from './content/recipes.js';
-import { isTool, maxUses, pickaxeNameForTier } from './content/tools.js';
+import { isTool, maxUses } from './content/tools.js';
 import { hexToLinear, mixColor } from './core/color.js';
 import { multiplyMatrices, perspectiveMatrix, viewMatrix, viewPlanes } from './core/mat4.js';
 import { clamp, lerp, random, smoothstep } from './core/math.js';
-import { rotate } from './core/quat.js';
-import { cross, dot, normalize, subtract } from './core/vec3.js';
-import { FIELD_SIZE, GRAVITY } from './physics/constants.js';
+import { cross, dot, isNear, normalize, subtract } from './core/vec3.js';
+import { FIELD_SIZE } from './physics/constants.js';
 import { tintedBlockColor } from './render/block-tints.js';
 import { SHADOW_MAP_SIZE } from './render/settings.js';
 import { DEPTH_ONLY_FRAGMENT } from './render/shaders/common.js';
@@ -67,163 +52,52 @@ const music = new Music(synth);
 const WORLD_KEY = 'jellycraft.world';
 let save = readStored(WORLD_KEY);
 let saveDirty = false;
-const events = new Events();
-const clock = new GameClock();
 const options = new Options();
-const world = new World(save ? save.seed : (Math.random() * 1e9) | 0, events);
-const field = new JellyField(world, options, clock);
-const collision = new PointCollision(world, field);
-const inventory = new Inventory(options, events);
-const craftingGrid = new CraftingGrid(inventory, options, events);
-const dayCycle = new DayCycle();
-const goals = new GoalTracker(inventory, craftingGrid, dayCycle, events);
-const input = new InputState();
-const particles = new Particles(collision);
-const softBodies = new SoftBodyPhysics({ world, field, collision, options, events });
-const fallingBlocks = new FallingBlocks(world, options, events);
-const waterFlow = new WaterFlow(world);
+const game = createGame({ seed: save ? save.seed : (Math.random() * 1e9) | 0, options });
+const { events, clock, world, field, inventory, craftingGrid, dayCycle, goals, input } = game;
+const { player, limbs, ragdoll, survival, entities, fallingBlocks, armSway } = game;
+game.camera = { thirdPerson: false, thirdPersonWhenLimp: true };
+exposeGame(game, () => ({ fps, chunks: world.chunks.size }));
+const P = window.JellyCraft.P;
+const RX = limbs.positions;
+const RV = limbs.velocities;
+const bodies = entities.bodies;
+const globs = game.sapBalls.balls;
+const sw = armSway.offset;
+let shake = 0;
 const mesher = new ChunkMesher(world);
-const poke = (x, y, z, fx, fy, fz, burst, radius) =>
-  field.push([x, y, z], [fx, fy, fz], radius, burst);
+const respawn = () => placeAtSpawn(player, limbs, world);
 
-events.on('trunk:lost', (trunk) => fallingBlocks.trunkLost(trunk));
-// a ordem destas reações faz parte do jogo: malha, gelatina, água, gravidade
-events.on('block:changed', ({ x, z }) => markForMeshing(x, z));
-events.on('block:changed', ({ x, y, z }) => field.refreshBlock(x, y, z));
-events.on('block:changed', (change) => waterFlow.blockChanged(change));
-events.on('block:changed', (change) => fallingBlocks.blockChanged(change));
+bindSounds(events, sfx, { player, clock });
 events.on('progress:changed', () => (saveDirty = true));
 events.on('inventory:changed', drawHud);
-events.on('tool:broken', ({ id }) => {
-  toast(ITEMS[id].name + ' quebrou!');
-  sfx.pop();
-});
-events.on('grid:item-added', sfx.putInGrid);
-events.on('item:crafted', () => {
-  sfx.craft();
-  goals.update();
-});
+events.on('tool:broken', ({ id }) => toast(ITEMS[id].name + ' quebrou!'));
+events.on('item:crafted', () => goals.update());
 events.on('night:survived', () => toast('Amanheceu! As criaturas da noite derretem no sol.'));
-events.on('goal:reached', sfx.craft);
+events.on('message', toast);
+events.on('health:changed', stats);
+events.on('workbench:opened', () => openBag(3));
+events.on('screen:shaken', ({ strength, keepStronger }) => {
+  shake = keepStronger ? Math.max(shake, strength) : strength;
+});
+events.on('player:hurt', () => {
+  $('ow').style.opacity = 0.55;
+  setTimeout(() => ($('ow').style.opacity = 0), 120);
+});
+events.on('player:died', () => $('rag').classList.add('hide'));
+events.on('ragdoll:started', () => $('rag').classList.remove('hide'));
+events.on('ragdoll:stopped', () => $('rag').classList.add('hide'));
+events.on('sap:hit', () => ($('sap').style.opacity = 0.75));
+events.on('sap:gone', () => ($('sap').style.opacity = 0));
 
-/** Marca para refazer a malha deste pedaço e dos vizinhos; nas bordas, sem esperar. */
-function markForMeshing(x, z) {
-  for (let dz = -1; dz <= 1; dz++)
-    for (let dx = -1; dx <= 1; dx++) {
-      const n = world.findChunk((x >> 4) + dx, (z >> 4) + dz);
-      if (!n) continue;
-      n.needsMesh = true;
-      const lx = x & 15,
-        lz = z & 15;
-      if ((!dx || (dx < 0 ? lx < 1 : lx > 14)) && (!dz || (dz < 0 ? lz < 1 : lz > 14)))
-        n.meshNow = true;
-    }
-}
-/* ============================ JELLY CRAFT ============================
-   Tudo em um arquivo, sem bibliotecas. WebGL2 + física de corpo mole:
-   - o terreno é uma malha de massas e molas (campo de deslocamento 3D)
-   - criaturas e blocos soltos são corpos moles por "shape matching"
-   - o jogador é um ragdoll de 15 pontos, preso à pose até apertar R
-======================================================================= */
 const $ = (id) => document.getElementById(id);
-
-/* ---------- blocos ---------- */
-
-/* ---------- opções e salvamento ---------- */
-
-/* ---------- ruído ---------- */
-
-// 1 gelado, 2 deserto
-/* ---------- mundo ---------- */
-
-/* ---------- gravidade dos blocos ----------
-   grav 1: sem bloco embaixo, cai.  2: aguenta até 3 blocos de vão para o lado.  0: desligada */
-
-/* quando o último pedaço do tronco some, a copa se solta */
-
-let landT = 0;
-const under = (f, x, z, m) => x > f.x - m && x < f.x + 1 + m && z > f.z - m && z < f.z + 1 + m;
-function crush(f) {
-  if (f.hit || f.v < 3) return; // bloco caindo em cima de você
-  if (under(f, P.x, P.z, PW) && f.y < P.y + PH && f.y > P.y + 0.7) {
-    f.hit = true;
-    const v = f.v,
-      leaf = f.ids[0] === LEAF;
-    hurt(leaf ? 0 : Math.min(12, v * 0.45 + Math.min(f.ids.length, 6) * 0.5));
-    if (!leaf && !P.rag && !P.dead) startRag(1.6);
-    sfx.hit();
-  }
-  for (const b of bodies)
-    if (
-      b.kind === 'mob' &&
-      under(f, b.c[0], b.c[2], 0.2) &&
-      Math.abs(f.y - b.c[1]) < b.size * 0.6
-    ) {
-      f.hit = true;
-      b.hp -= f.ids[0] === LEAF ? 0 : 3;
-      b.kick(random(-4, 4), -3, random(-4, 4), 2);
-    }
+function showBoss() {
+  let boss = null;
+  for (const body of bodies)
+    if (body.species?.isBoss && isNear(body.center, player, 30)) boss = body;
+  $('boss').classList.toggle('hide', !boss);
+  if (boss) $('bossF').style.width = clamp(boss.health / boss.maxHealth, 0, 1) * 100 + '%';
 }
-function sideOut(f, x, y, z, m) {
-  let best = null,
-    bd = 9;
-  for (const [a, c] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ]) {
-    if (world.isSolid(f.x + a, Math.floor(y), f.z + c)) continue;
-    const X = a ? (a > 0 ? f.x + 1 + m : f.x - m) : x,
-      Z = c ? (c > 0 ? f.z + 1 + m : f.z - m) : z,
-      d = Math.abs(X - x) + Math.abs(Z - z);
-    if (d < bd) {
-      bd = d;
-      best = [X, Z];
-    }
-  }
-  return best;
-}
-function eject(f, y0, y1) {
-  // ninguém fica preso dentro do bloco que pousou
-  const pts = (X, n) => {
-    for (let i = 0; i < n * 3; i += 3)
-      if (under(f, X[i], X[i + 2], 0) && X[i + 1] >= y0 && X[i + 1] < y1) {
-        if (y1 - X[i + 1] < 0.6) {
-          X[i + 1] = y1 + 0.03;
-          continue;
-        }
-        const o = sideOut(f, X[i], X[i + 1], X[i + 2], 0.06);
-        if (o) {
-          X[i] = o[0];
-          X[i + 2] = o[1];
-        }
-      }
-  };
-  if (P.rag) pts(RX, RN);
-  else if (under(f, P.x, P.z, PW) && P.y < y1 && P.y + PH > y0) {
-    if (y1 - P.y < 0.9 && !collides(P.x, y1 + 0.001, P.z)) {
-      P.y = y1 + 0.001;
-      P.vy = Math.max(P.vy, 0);
-    } else
-      out: for (let q = 0.35; q < 2.2; q += 0.3)
-        for (let a = 0; a < 8; a++)
-          for (const h of [0, 0.5, 1.01]) {
-            const X = P.x + Math.cos(a * 0.785) * q,
-              Z = P.z + Math.sin(a * 0.785) * q;
-            if (!collides(X, P.y + h, Z)) {
-              P.x = X;
-              P.y += h;
-              P.z = Z;
-              break out;
-            }
-          }
-  }
-  for (const b of bodies)
-    if (Math.abs(b.c[0] - f.x - 0.5) < 2 && Math.abs(b.c[2] - f.z - 0.5) < 2) pts(b.X, 8);
-}
-
-/* ---------- campo de gelatina: massas e molas em cada canto de bloco ---------- */
 
 /* ---------- WebGL ---------- */
 const cv = $('gl'),
@@ -447,1584 +321,7 @@ function updateChunks(px, pz, budget) {
   return left;
 }
 
-/* ---------- som ---------- */
-
-/* ---------- física de pontos e corpos moles ---------- */
-
-const bodies = [];
-class Body extends SoftBody {
-  constructor(kind, x, y, z, size, id, taper = 0) {
-    const head = random(6.28);
-    const think = random(2);
-    const blink = random(4);
-    super(x, y, z, size, { taper, heading: kind === 'mob' ? head : null });
-    this.kind = kind;
-    this.id = id;
-    this.head = head;
-    this.think = think;
-    this.blink = blink;
-    this.fuse = 0;
-    this.hp = 5;
-    this.foe = false;
-    this.staysUpright = kind === 'mob';
-    this.bounce = kind === 'mob' ? 0.15 : 0.4;
-  }
-}
-addAliases(Body.prototype, {
-  X: 'positions',
-  V: 'velocities',
-  rot: 'rotation',
-  c: 'center',
-  vc: 'averageVelocity',
-  off: 'wobbleOffset',
-  ground: 'groundTime',
-  head: 'heading',
-  held: 'isHeld',
-  free: 'tumbles',
-  fly: 'floats',
-});
-addAliases(FallingColumn.prototype, { v: 'speed', hit: 'hasHit' });
-events.on('body:landed', ({ body }) => {
-  if (near(body.c, 22)) sfx.softLand();
-});
-events.on('column:moved', ({ column }) => crush(column));
-events.on('column:landed', ({ column, bottom, top }) => eject(column, bottom, top));
-events.on('column:landed', ({ column: f, bottom, settling }) => {
-  if (settling) return;
-  poke(
-    f.x + 0.5,
-    bottom,
-    f.z + 0.5,
-    0,
-    -Math.min(f.speed * 0.5, 8),
-    0,
-    Math.min(f.speed * 0.14, 2.5),
-    2.6,
-  );
-  if (Math.hypot(f.x - P.x, f.z - P.z) < 26 && clock.time - landT > 0.05) {
-    landT = clock.time;
-    sfx.land(clamp(f.speed / 16, 0.15, 0.9));
-  }
-  if (f.speed > 5) splat(f.x + 0.5, bottom - 1 + 1.1, f.z + 0.5, ITEM_COLORS[f.ids[0]], 3, 3);
-});
-const near = (c, d) => Math.hypot(c[0] - P.x, c[1] - P.y, c[2] - P.z) < d;
-
-// respingos
-const splat = (...details) => particles.burst(...details);
-const MOBC = ['#8d9c6a', '#a88f6b', '#6f8f93', '#b9a27c', '#7c8a5a', '#97796a'].map(hexToLinear);
-function mobAI(b, dt) {
-  b.blink -= dt;
-  if (b.blink < -0.12) b.blink = random(2, 5);
-  b.think -= dt;
-  if (b.held || b.think > 0 || b.ground <= 0) return;
-  b.think = random(0.7, 2.6);
-  if (random() < 0.55) b.head += random(-1.3, 1.3);
-  const f = rotate([0, Math.sin(b.head / 2), 0, Math.cos(b.head / 2)], 0, 0, 1);
-  const ax = Math.floor(b.c[0] + f[0] * 1.6),
-    az = Math.floor(b.c[2] + f[2] * 1.6),
-    ay = Math.floor(b.c[1]);
-  if (world.getBlock(ax, ay - 1, az) === WATER || world.getBlock(ax, ay - 2, az) === WATER) {
-    b.head += 2.4;
-    return;
-  }
-  for (let i = 0; i < 8; i++) {
-    const top = (i >> 1) & 1;
-    b.V[i * 3] += f[0] * 3.2;
-    b.V[i * 3 + 2] += f[2] * 3.2;
-    b.V[i * 3 + 1] += top ? 8.6 : 7;
-  }
-  if (near(b.c, 14)) sfx.critterHop();
-}
-function spawnMobs() {
-  let n = 0;
-  for (const b of bodies) if (b.kind === 'mob' && !b.foe) n++;
-  if (n >= 9) return;
-  const a = random(6.28),
-    r = random(12, 34),
-    x = Math.floor(P.x + Math.cos(a) * r),
-    z = Math.floor(P.z + Math.sin(a) * r);
-  let y = WORLD_HEIGHT - 2;
-  while (y > 1 && !world.getBlock(x, y, z)) y--;
-  if (world.getBlock(x, y, z) !== MOSS && world.getBlock(x, y, z) !== FROST) return;
-  const s = random(0.75, 1.25),
-    b = new Body('mob', x + 0.5, y + 1.05 + s / 2, z + 0.5, s, 0, 0.24);
-  b.col = MOBC[random(6) | 0];
-  bodies.push(b);
-}
-function stepBodies(dt) {
-  for (let k = bodies.length - 1; k >= 0; k--) {
-    const b = bodies[k];
-    if (b.kind === 'mob') {
-      if (b.hp <= 0) {
-        bodies.splice(k, 1);
-        mobDie(b);
-        continue;
-      }
-      b.foe ? foeAI(b, dt) : mobAI(b, dt);
-    }
-    softBodies.step(b, dt, P);
-    const c = b.c,
-      dx = c[0] - P.x,
-      dz = c[2] - P.z,
-      feet = P.y,
-      dh = Math.hypot(dx, dz);
-    if (c[1] < -8 || !isFinite(c[0]) || dh > 70 || (b.kind !== 'mob' && b.age > 90)) {
-      bodies.splice(k, 1);
-      continue;
-    }
-    if (b.fuse > 0) {
-      b.fuse -= dt;
-      if (((b.fuse * 6) | 0) !== (((b.fuse + dt) * 6) | 0))
-        splat(c[0], c[1] + b.size / 2, c[2], [1, 0.8, 0.4], 1, 2);
-      if (b.fuse <= 0) {
-        bodies.splice(k, 1);
-        explode(c[0], c[1], c[2]);
-        continue;
-      }
-    }
-    const small = b.kind === 'drop',
-      ox = P.x - c[0],
-      oy = P.y + 0.9 - c[1],
-      oz = P.z - c[2],
-      d = Math.hypot(ox, oy, oz);
-    if (
-      ((small && b.age > 0.45) || (b.kind === 'block' && b.age > 1.6 && !b.fuse && !b.held)) &&
-      d < (small ? 2.8 : 1.45)
-    ) {
-      if (d < 1) {
-        inventory.give(b.id);
-        inventory.refresh();
-        sfx.collect();
-        bodies.splice(k, 1);
-        continue;
-      }
-      const f = (26 * dt) / d;
-      for (let i = 0; i < 24; i += 3) {
-        b.V[i] += ox * f * 2;
-        b.V[i + 1] += oy * f * 2;
-        b.V[i + 2] += oz * f * 2;
-      }
-    } else if (!small && !b.held && P.stuck !== b) {
-      const rr = b.size * 0.5 + 0.32;
-      if (dh < rr && feet < c[1] + b.size * 0.62 && feet + 1.7 > c[1] - b.size * 0.5) {
-        if (!P.rag && P.vy < -1.5 && feet > c[1]) {
-          P.vy = clamp(-P.vy * 0.85, 8.5, 20);
-          P.ground = false;
-          for (let i = 0; i < 8; i++) if ((i >> 1) & 1) b.V[i * 3 + 1] -= 11;
-          sfx.bounce();
-          if (b.foe) {
-            b.hp -= b.st === 'dizzy' ? 6 : 3;
-            P.inv = Math.max(P.inv, 0.4);
-          }
-        } else {
-          const f = ((rr - dh) * (b.foe ? 30 : 70) * dt) / (dh + 0.01);
-          for (let i = 0; i < 24; i += 3) {
-            b.V[i] += dx * f;
-            b.V[i + 2] += dz * f;
-          }
-          if (!P.rag) {
-            P.vx -= dx * f * 0.4;
-            P.vz -= dz * f * 0.4;
-          }
-        }
-      }
-    }
-    for (let j = 0; j < k; j++) {
-      const o = bodies[j];
-      const ex = o.c[0] - c[0],
-        ey = o.c[1] - c[1],
-        ez = o.c[2] - c[2],
-        m = (o.size + b.size) * 0.52,
-        q = ex * ex + ey * ey + ez * ez;
-      if (q >= m * m || q < 1e-6) continue;
-      const l = Math.sqrt(q),
-        f = ((m - l) * 60 * dt) / l;
-      for (let i = 0; i < 24; i += 3) {
-        b.V[i] -= ex * f;
-        b.V[i + 1] -= ey * f;
-        b.V[i + 2] -= ez * f;
-        o.V[i] += ex * f;
-        o.V[i + 1] += ey * f;
-        o.V[i + 2] += ez * f;
-      }
-    }
-  }
-  particles.step(dt);
-}
-function explode(x, y, z) {
-  sfx.explode();
-  shake = 1;
-  splat(x, y, z, [1, 0.5, 0.25], 26, 11);
-  const R = 3.5;
-  let made = 0;
-  for (let Y = Math.floor(y - R); Y <= y + R; Y++)
-    for (let Z = Math.floor(z - R); Z <= z + R; Z++)
-      for (let X = Math.floor(x - R); X <= x + R; X++) {
-        const dx = X + 0.5 - x,
-          dy = Y + 0.5 - y,
-          dz = Z + 0.5 - z,
-          d = Math.hypot(dx, dy, dz);
-        if (d > R + random(-0.4, 0.3)) continue;
-        const id = world.getBlock(X, Y, Z);
-        if (!id || id === BEDROCK || id === WATER) continue;
-        world.setBlock(X, Y, Z, 0);
-        if (id === BARREL) {
-          const b = new Body('block', X + 0.5, Y + 0.5, Z + 0.5, 0.9, BARREL);
-          b.fuse = random(0.25, 0.7);
-          b.kick(dx * 3, 6, dz * 3, 2);
-          bodies.push(b);
-          continue;
-        }
-        if (made < 22 && random() < 0.3 && bodies.length < 70) {
-          made++;
-          const small = random() < 0.6,
-            b = new Body(
-              small ? 'drop' : 'block',
-              X + 0.5,
-              Y + 0.5,
-              Z + 0.5,
-              small ? 0.38 : 0.85,
-              id,
-            ),
-            k = (R - d + 1) * 4;
-          bodies.push(b);
-          b.kick((dx / (d + 0.2)) * k, (dy / (d + 0.2)) * k + 6, (dz / (d + 0.2)) * k, 2.5);
-        }
-      }
-  poke(x, y, z, 0, 2, 0, 15, 9);
-  for (const b of bodies) {
-    const dx = b.c[0] - x,
-      dy = b.c[1] - y,
-      dz = b.c[2] - z,
-      d = Math.hypot(dx, dy, dz);
-    if (d < 9 && b.age > 0.05) {
-      const k = ((9 - d) * 2.4) / (d + 0.3);
-      b.kick(dx * k, dy * k + (9 - d) * 0.9, dz * k, 2);
-      if (d < 5) b.hp -= (5.5 - d) * 3;
-    }
-  }
-  const dx = P.x - x,
-    dy = P.y + 0.9 - y,
-    dz = P.z - z,
-    d = Math.hypot(dx, dy, dz);
-  if (d < 8) {
-    hurt((6.5 - d) * 2.6);
-    const k = ((8 - d) * 2.6) / (d + 0.4);
-    P.vx += dx * k;
-    P.vy += dy * k + (8 - d) * 1.1;
-    P.vz += dz * k;
-    if (d < 6.5) {
-      if (!P.rag) startRag(2.6);
-      else
-        for (let i = 0; i < RN; i++) {
-          RV[i * 3] += dx * k;
-          RV[i * 3 + 1] += dy * k + (8 - d);
-          RV[i * 3 + 2] += dz * k;
-        }
-    }
-  }
-}
-
-/* ---------- jogador + ragdoll ---------- */
-const P = {
-  x: 0,
-  y: 40,
-  z: 0,
-  vx: 0,
-  vy: 0,
-  vz: 0,
-  yaw: 0,
-  pitch: 0,
-  ground: false,
-  rag: false,
-  cam3: false,
-  ragCam3: true,
-  phase: 0,
-  sink: [0, 0, 0],
-  auto: 0,
-  swing: 0,
-  wet: false,
-};
-const PW = 0.3,
-  PH = 1.75,
-  EYE = 1.58;
-let shake = 0;
-const RN = 15,
-  RX = new Float32Array(45),
-  RV = new Float32Array(45); // 0 cabeça 1 peito 2 quadril 3/4 cotovelo,mão E 5/6 D 7/8 joelho,pé E 9/10 D 11/12 ombros 13/14 ilíacos
-const POSE = [
-  [0, 1.56, 0],
-  [0, 1.2, 0],
-  [0, 0.76, 0],
-  [-0.33, 1, 0],
-  [-0.36, 0.76, 0.05],
-  [0.33, 1, 0],
-  [0.36, 0.76, 0.05],
-  [-0.12, 0.4, 0.03],
-  [-0.12, 0.07, 0],
-  [0.12, 0.4, 0.03],
-  [0.12, 0.07, 0],
-  [-0.24, 1.22, 0],
-  [0.24, 1.22, 0],
-  [-0.12, 0.74, 0],
-  [0.12, 0.74, 0],
-];
-const pd = (a, b) =>
-  Math.hypot(POSE[a][0] - POSE[b][0], POSE[a][1] - POSE[b][1], POSE[a][2] - POSE[b][2]);
-const LINKS = [
-  [0, 1, 0.8],
-  [0, 11, 0.5],
-  [0, 12, 0.5],
-  [1, 2, 0.8],
-  [1, 11, 0.9],
-  [1, 12, 0.9],
-  [11, 12, 0.9],
-  [2, 13, 0.9],
-  [2, 14, 0.9],
-  [13, 14, 0.9],
-  [11, 13, 0.7],
-  [12, 14, 0.7],
-  [11, 14, 0.6],
-  [12, 13, 0.6],
-  [11, 3, 0.55],
-  [3, 4, 0.55],
-  [12, 5, 0.55],
-  [5, 6, 0.55],
-  [13, 7, 0.6],
-  [7, 8, 0.6],
-  [14, 9, 0.6],
-  [9, 10, 0.6],
-]
-  .map(([a, b, s]) => [a, b, pd(a, b), s, 0])
-  .concat([
-    [0, 2, 0.55, 0.5, 1],
-    [8, 13, 0.28, 0.4, 1],
-    [10, 14, 0.28, 0.4, 1],
-    [7, 9, 0.14, 0.4, 1],
-    [8, 10, 0.14, 0.4, 1],
-    [4, 2, 0.2, 0.4, 1],
-    [6, 2, 0.2, 0.4, 1],
-  ]);
-function collides(x, y, z) {
-  for (let Y = Math.floor(y); Y <= Math.floor(y + PH); Y++)
-    for (let Z = Math.floor(z - PW); Z <= Math.floor(z + PW); Z++)
-      for (let X = Math.floor(x - PW); X <= Math.floor(x + PW); X++)
-        if (world.isSolid(X, Y, Z)) return true;
-  return false;
-}
-
-function stepPlayer(dt) {
-  const f =
-      (input.keys.KeyW || input.keys.ArrowUp ? 1 : 0) -
-      (input.keys.KeyS || input.keys.ArrowDown ? 1 : 0),
-    s =
-      (input.keys.KeyD || input.keys.ArrowRight ? 1 : 0) -
-      (input.keys.KeyA || input.keys.ArrowLeft ? 1 : 0),
-    l = Math.hypot(f, s) || 1;
-  const sn = Math.sin(P.yaw),
-    cs = Math.cos(P.yaw),
-    mx = (-sn * f + cs * s) / l,
-    mz = (-cs * f - sn * s) / l;
-  if (P.rag) {
-    stepRag(dt, mx, mz);
-    return;
-  }
-  P.wet = world.isWaterAt(P.x, P.y + 0.7, P.z);
-  P.low += ((input.keys.KeyC && !P.fly ? 1 : 0) - P.low) * Math.min(1, 12 * dt);
-  const crouch = !!input.keys.KeyC && !P.fly;
-  if (!options.freeMode) P.fly = false;
-  const sp =
-      (P.fly
-        ? input.keys.ShiftLeft
-          ? 17
-          : 10
-        : crouch
-          ? 2
-          : input.keys.ShiftLeft || input.keys.ShiftRight
-            ? 7.4
-            : 4.7) *
-      (P.wet ? 0.6 : 1) *
-      (P.slow > 0 || P.stuck ? 0.55 : 1),
-    ac = 1 - Math.exp(-(P.ground || P.fly ? 11 : P.wet ? 5 : 3.2) * dt);
-  P.vx += (mx * sp - P.vx) * ac * (P.ground || P.wet || f || s ? 1 : 0.25);
-  P.vz += (mz * sp - P.vz) * ac * (P.ground || P.wet || f || s ? 1 : 0.25);
-  if (P.fly)
-    P.vy +=
-      (((input.keys.Space ? 1 : 0) - (input.keys.KeyC ? 1 : 0)) * 9 - P.vy) * Math.min(1, 9 * dt);
-  else if (P.wet) {
-    P.vy -= 6 * dt;
-    P.vy *= Math.exp(-2.4 * dt);
-    if (input.keys.Space) P.vy += (collides(P.x + mx * 0.35, P.y, P.z + mz * 0.35) ? 42 : 19) * dt;
-  } else P.vy -= GRAVITY * dt;
-  P.vy = clamp(P.vy, -42, 30);
-  if (input.keys.Space && P.ground && !P.wet && !P.fly) {
-    P.vy = 8.3;
-    P.ground = false;
-    poke(P.x, P.y, P.z, 0, -3.2, 0, 1, 2.2);
-    sfx.jump();
-  }
-  const was = P.ground,
-    vy = P.vy;
-  P.ground = false;
-  const mv = (a, d) => {
-    const o = P[a];
-    P[a] += d;
-    if (!collides(P.x, P.y, P.z)) {
-      if (a !== 'y' && crouch && was && !collides(P.x, P.y - 0.25, P.z)) {
-        P[a] = o;
-        P['v' + a] = 0;
-      }
-      return false;
-    }
-    if (a === 'y') {
-      if (d < 0) P.y = Math.floor(P.y) + 1.0005;
-      else P.y = Math.min(o + 0, Math.floor(P.y + PH) - PH - 0.001);
-      if (collides(P.x, P.y, P.z)) P.y = o;
-    } else P[a] = o;
-    return true;
-  };
-  if (collides(P.x, P.y, P.z)) {
-    P.y += 5 * dt;
-    P.vy = 0;
-  } else {
-    if (mv('y', P.vy * dt)) {
-      if (vy < 0) {
-        P.ground = true;
-        P.fly = false;
-        const id = world.getBlock(Math.floor(P.x), Math.floor(P.y - 0.5), Math.floor(P.z));
-        land(-vy, id, was);
-      } else P.vy = 0;
-      if (vy > 0) poke(P.x, P.y + PH, P.z, 0, vy * 0.3, 0, 0, 1.6);
-    }
-    const hs = Math.hypot(P.vx, P.vz);
-    if (mv('x', P.vx * dt)) {
-      if (Math.abs(P.vx) > 3)
-        poke(P.x + Math.sign(P.vx) * 0.5, P.y + 0.9, P.z, P.vx * 0.12, 0, 0, 0, 1.6);
-      P.vx *= -0.25;
-    }
-    if (mv('z', P.vz * dt)) {
-      if (Math.abs(P.vz) > 3)
-        poke(P.x, P.y + 0.9, P.z + Math.sign(P.vz) * 0.5, 0, 0, P.vz * 0.12, 0, 1.6);
-      P.vz *= -0.25;
-    }
-    if (P.ground) {
-      const op = P.phase;
-      P.phase += hs * dt * 2.1;
-      if (Math.floor(op / Math.PI) !== Math.floor(P.phase / Math.PI) && hs > 1) {
-        sfx.step();
-        poke(P.x, P.y, P.z, 0, -1.5, 0, 0.5, 1.7);
-      }
-    }
-  }
-  if (P.ground) {
-    poke(P.x, P.y, P.z, 0, -20 * dt, 0, 0, 1.8);
-    const X = Math.round(P.x),
-      Y = Math.round(P.y),
-      Z = Math.round(P.z);
-    const u = field.risingSpeedAt(X, Y, Z);
-    if (u > 5.5) {
-      P.vy = Math.min(u * 0.9, 12);
-      P.ground = false;
-    }
-  }
-  const o = P.ground ? field.offsetAt(P.x, P.y, P.z) : [0, 0, 0],
-    k = 1 - Math.exp(-22 * dt);
-  for (let a = 0; a < 3; a++) P.sink[a] += (o[a] - P.sink[a]) * k;
-  if (P.y < -12) respawn();
-}
-function land(v, id, was) {
-  if (id === SPRING && v > 1.5) {
-    P.vy = input.keys.Space ? clamp(v * 1.12, 15, 27) : Math.max(v * 0.85, 7);
-    P.ground = false;
-    sfx.bounce();
-    poke(P.x, P.y, P.z, 0, -6, 0, 2, 2.6);
-    return;
-  }
-  if (v > 15.5) hurt((v - 14.5) * 0.9);
-  if (P.rag) return;
-  if (v > 24 && !input.keys.Space) {
-    P.vy = v * 0.4;
-    startRag(2.2);
-    poke(P.x, P.y, P.z, 0, -9, 0, 5, 4.5);
-    return;
-  }
-  if (!was && v > 2.5) {
-    const q = clamp(v / 14, 0.2, 1);
-    sfx.land(q);
-    poke(P.x, P.y, P.z, 0, -v * 0.55, 0, v * 0.16, 2.2 + v * 0.08);
-    if (v > 9) splat(P.x, P.y + 0.1, P.z, ITEM_COLORS[id] || [1, 1, 1], 6, 3);
-  }
-  if (v > 7.5) {
-    P.vy = v * (input.keys.Space ? 0.55 : 0.36);
-    P.ground = false;
-    if (input.keys.Space) P.vy = Math.max(P.vy, 8.6);
-  } else P.vy = 0;
-}
-function basis(yaw) {
-  return { r: [Math.cos(yaw), 0, -Math.sin(yaw)], f: [-Math.sin(yaw), 0, -Math.cos(yaw)] };
-}
-function poseTarget(i, o) {
-  const b = basis(P.yaw),
-    p = POSE[i],
-    hs = clamp(Math.hypot(P.vx, P.vz) / 5, 0, 1.3),
-    sw = Math.sin(P.phase),
-    cw = Math.cos(P.phase);
-  let x = p[0],
-    y = p[1],
-    f = p[2];
-  const L = i === 7 || i === 8 || i === 5 || i === 6,
-    m = L ? 1 : -1;
-  if (i === 8 || i === 10) {
-    f += m * sw * 0.36 * hs;
-    y += Math.max(0, m * cw) * 0.2 * hs;
-  }
-  if (i === 7 || i === 9) {
-    f += m * sw * 0.2 * hs + 0.06 * hs;
-    y += Math.max(0, m * cw) * 0.1 * hs;
-  }
-  if (i === 4 || i === 6) {
-    f += m * sw * 0.34 * hs + 0.05;
-    y += Math.abs(sw) * 0.1 * hs;
-  }
-  if (i === 3 || i === 5) f += m * sw * 0.14 * hs;
-  if (!P.ground && !P.wet && (i === 4 || i === 6)) y += clamp(-P.vy * 0.05, -0.1, 0.6);
-  if ((i === 6 || i === 5) && P.swing > 0) {
-    const s = Math.sin(P.swing * Math.PI);
-    f += s * (i === 6 ? 0.55 : 0.25);
-    y += s * (i === 6 ? 0.45 : 0.15);
-  }
-  if (i <= 1 || i === 11 || i === 12) y += Math.abs(cw) * 0.04 * hs;
-  o[0] = P.x + P.sink[0] + b.r[0] * x + b.f[0] * f;
-  o[1] = P.y + P.sink[1] + y;
-  o[2] = P.z + P.sink[2] + b.r[2] * x + b.f[2] * f;
-}
-const tmp = [0, 0, 0];
-function snapPose() {
-  for (let i = 0; i < RN; i++) {
-    poseTarget(i, tmp);
-    for (let a = 0; a < 3; a++) {
-      RX[i * 3 + a] = tmp[a];
-      RV[i * 3 + a] = 0;
-    }
-  }
-}
-function stepPose(dt) {
-  const pv = [P.vx, P.vy, P.vz];
-  for (let i = 0; i < RN; i++) {
-    poseTarget(i, tmp);
-    const core = i <= 2 || i >= 11,
-      K = core ? 900 : 420 / options.softness,
-      C = core ? 38 : 15;
-    for (let a = 0; a < 3; a++) {
-      const q = i * 3 + a;
-      RV[q] += ((tmp[a] - RX[q]) * K - (RV[q] - pv[a]) * C) * dt;
-      RX[q] += RV[q] * dt;
-      if (Math.abs(tmp[a] - RX[q]) > 2.5) {
-        RX[q] = tmp[a];
-        RV[q] = pv[a];
-      }
-    }
-  }
-}
-function startRag(auto = 0) {
-  if (P.rag) return;
-  P.rag = true;
-  unstick();
-  P.auto = auto;
-  P.ragT = 0;
-  const b = basis(P.yaw);
-  grab = null;
-  mining = 0;
-  for (let i = 0; i < RN; i++) {
-    const top = clamp((RX[i * 3 + 1] - P.y) / 1.6, 0, 1.1);
-    RV[i * 3] = P.vx + b.f[0] * 2.6 * top + random(-1, 1);
-    RV[i * 3 + 1] = P.vy + 1.2 + random(-1, 1);
-    RV[i * 3 + 2] = P.vz + b.f[2] * 2.6 * top + random(-1, 1);
-    const X = Math.floor(RX[i * 3]),
-      Y = Math.floor(RX[i * 3 + 1]),
-      Z = Math.floor(RX[i * 3 + 2]);
-    if (world.isSolid(X, Y, Z)) {
-      RX[i * 3] = P.x;
-      RX[i * 3 + 2] = P.z;
-      RX[i * 3 + 1] = Math.max(RX[i * 3 + 1], P.y + 0.1);
-    }
-  }
-  sfx.goLimp();
-  $('rag').classList.remove('hide');
-}
-function endRag() {
-  P.rag = false;
-  P.auto = 0;
-  $('rag').classList.add('hide');
-  P.x = RX[6];
-  P.z = RX[8];
-  let y = RX[7] - 0.4;
-  P.vx = RV[6] * 0.5;
-  P.vz = RV[8] * 0.5;
-  P.vy = 3;
-  let best = null;
-  for (let r = 0; r < 3 && !best; r++)
-    for (let t = 0; t < 14 && !best; t++)
-      for (const [a, b] of [
-        [0, 0],
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ])
-        if (!collides(P.x + a * r * 0.5, y + t * 0.25, P.z + b * r * 0.5)) {
-          best = [P.x + a * r * 0.5, y + t * 0.25, P.z + b * r * 0.5];
-          break;
-        }
-  if (best) [P.x, P.y, P.z] = best;
-  else P.y = y + 3;
-  P.ground = false;
-  sfx.standUp();
-  poke(P.x, P.y, P.z, 0, -4, 0, 2, 2.5);
-}
-const RT = new Float32Array(45);
-function stepRag(dt, mx, mz) {
-  P.ragT += dt;
-  let gnd = 0;
-  const kx =
-      mx *
-      (input.keys.KeyW ||
-      input.keys.KeyA ||
-      input.keys.KeyS ||
-      input.keys.KeyD ||
-      input.keys.ArrowUp ||
-      input.keys.ArrowDown ||
-      input.keys.ArrowLeft ||
-      input.keys.ArrowRight
-        ? 1
-        : 0),
-    kz = kx || mz ? mz : 0;
-  for (let i = 0; i < RN; i++) {
-    const q = i * 3,
-      w = world.isWaterAt(RX[q], RX[q + 1], RX[q + 2]);
-    RV[q + 1] -= (w ? -5 : GRAVITY) * dt;
-    if (w) for (let a = 0; a < 3; a++) RV[q + a] *= Math.exp(-2.5 * dt);
-    if (i < 3) {
-      RV[q] += kx * 16 * dt;
-      RV[q + 2] += kz * 16 * dt;
-    }
-    for (let a = 0; a < 3; a++) {
-      RV[q + a] = clamp(RV[q + a], -38, 38);
-      RT[q + a] = RX[q + a] + RV[q + a] * dt;
-    }
-  }
-  const soft = clamp(1 / Math.sqrt(options.softness), 0.6, 1.3);
-  for (let it = 0; it < 7; it++)
-    for (const [a, b, L, s, min] of LINKS) {
-      const A = a * 3,
-        C = b * 3,
-        dx = RT[C] - RT[A],
-        dy = RT[C + 1] - RT[A + 1],
-        dz = RT[C + 2] - RT[A + 2],
-        d = Math.hypot(dx, dy, dz) || 1e-4;
-      if (min && d >= L) continue;
-      const f = ((d - L) / d) * 0.5 * Math.min(1, s * soft) * 0.75;
-      RT[A] += dx * f;
-      RT[A + 1] += dy * f;
-      RT[A + 2] += dz * f;
-      RT[C] -= dx * f;
-      RT[C + 1] -= dy * f;
-      RT[C + 2] -= dz * f;
-    }
-  for (let i = 0; i < RN; i++) {
-    const q = i * 3;
-    for (let a = 0; a < 3; a++) RV[q + a] = clamp((RT[q + a] - RX[q + a]) / dt, -38, 38);
-    const v = RV[q + 1];
-    const h = collision.movePoint(RX, RV, q, dt, i === 0 ? 0.2 : 0.1, 0.42, 4.5);
-    if (h & 2) {
-      gnd++;
-      if (v < -6 && i < 3) sfx.land(clamp(-v / 16, 0.2, 1));
-    }
-    if (i !== 1 && Math.hypot(RX[q] - RX[3], RX[q + 1] - RX[4], RX[q + 2] - RX[5]) > 2.6)
-      for (let a = 0; a < 3; a++) {
-        RX[q + a] = RX[3 + a];
-        RV[q + a] = RV[3 + a];
-      }
-  }
-  if (gnd) poke(RX[6], RX[7] - 0.2, RX[8], 0, -12 * dt, 0, 0, 1.8);
-  if (input.keys.Space && P.ragT > (P.flop || 0)) {
-    P.flop = P.ragT + 0.45;
-    if (gnd) {
-      for (let i = 0; i < RN; i++) {
-        RV[i * 3] += kx * 4 + random(-3, 3);
-        RV[i * 3 + 1] += random(4, 9);
-        RV[i * 3 + 2] += kz * 4 + random(-3, 3);
-      }
-      sfx.hit();
-    }
-  }
-  {
-    const px = Math.floor(RX[6]),
-      pz = Math.floor(RX[8]);
-    if (
-      gnd &&
-      world.getBlock(px, Math.floor(RX[7] - 0.55), pz) === SPRING &&
-      RV[7] > -1 &&
-      P.ragT > (P.tr || 0)
-    ) {
-      P.tr = P.ragT + 0.4;
-      for (let i = 0; i < RN; i++) RV[i * 3 + 1] += 13;
-      poke(RX[6], RX[7] - 0.3, RX[8], 0, -6, 0, 2, 2.6);
-      sfx.bounce();
-    }
-  }
-  P.x = RX[6];
-  P.y = RX[7] - 0.75;
-  P.z = RX[8];
-  P.vx = RV[6];
-  P.vy = RV[7];
-  P.vz = RV[8];
-  P.sink[0] = P.sink[1] = P.sink[2] = 0;
-  if (P.y < -12) {
-    endRag();
-    respawn();
-  }
-  if (P.auto > 0 && P.ragT > P.auto && Math.hypot(RV[6], RV[7], RV[8]) < 1.5) endRag();
-}
-
-function respawn() {
-  for (let r = 0; r < 400; r++) {
-    const a = r * 0.7,
-      x = Math.round(Math.cos(a) * r * 0.7),
-      z = Math.round(Math.sin(a) * r * 0.7),
-      h = world.terrain.heightAt(x, z);
-    if (h > SEA_LEVEL + 1 && h < 34 && (r > 300 || world.terrain.biomeAt(x, z) === 0)) {
-      const y = world.topBlockHeight(x, z),
-        t = world.getBlock(x, y, z);
-      if ((t !== MOSS && r < 300) || t === LEAF || t === LOG) continue;
-      P.x = x + 0.5;
-      P.z = z + 0.5;
-      P.y = y + 1.01;
-      P.vx = P.vy = P.vz = 0;
-      snapPose();
-      return;
-    }
-  }
-  P.x = P.z = 0.5;
-  P.y = world.topBlockHeight(0, 0) + 2;
-  snapPose();
-}
-
-/* ---------- sobrevivência ---------- */
-Object.assign(P, {
-  stuck: null,
-  slow: 0,
-  hp: 20,
-  air: 12,
-  dead: 0,
-  inv: 0,
-  reg: 0,
-  fly: false,
-  low: 0,
-  night: 0,
-});
-function hurt(n, kx = 0, kz = 0) {
-  n = Math.round(n);
-  if (options.freeMode || P.dead || n <= 0 || P.inv > 0) return;
-  P.hp = Math.max(0, P.hp - n);
-  P.inv = 0.55;
-  sfx.hurt();
-  $('ow').style.opacity = 0.55;
-  setTimeout(() => ($('ow').style.opacity = 0), 120);
-  if (P.rag)
-    for (let i = 0; i < RN; i++) {
-      RV[i * 3] += kx;
-      RV[i * 3 + 1] += 3;
-      RV[i * 3 + 2] += kz;
-    }
-  else {
-    P.vx += kx;
-    P.vz += kz;
-    if (kx || kz) {
-      P.vy = 5;
-      P.ground = false;
-    }
-  }
-  if (P.hp <= 0) {
-    P.dead = 3.4;
-    startRag();
-    P.auto = 0;
-    $('rag').classList.add('hide');
-    toast('Você derreteu! Já já você endurece de novo.');
-  }
-  stats();
-}
-function eat() {
-  if (P.dead) return;
-  if (options.freeMode || P.hp >= 20) {
-    toast('Sua vida já está cheia.');
-    return;
-  }
-  if (inventory.counts[FRUIT] <= 0) {
-    toast('Sem frutas. Procure nas folhas rubras.');
-    return;
-  }
-  inventory.counts[FRUIT]--;
-  P.hp = Math.min(20, P.hp + 5);
-  stats();
-  P.swing = 1;
-  sfx.eat();
-  saveDirty = true;
-  inventory.refresh();
-}
-function stepLife(dt) {
-  P.inv -= dt;
-  if (P.slow > 0 && (P.slow -= dt) <= 0) $('sap').style.opacity = 0;
-  if (P.stuck && (bodies.indexOf(P.stuck) < 0 || P.dead || options.freeMode)) P.stuck = null;
-  {
-    let G = null;
-    for (const b of bodies) if (b.ft === 'golem' && near(b.c, 30)) G = b;
-    $('boss').classList.toggle('hide', !G);
-    if (G) $('bossF').style.width = clamp(G.hp / G.max, 0, 1) * 100 + '%';
-  }
-  if (P.dead) {
-    P.dead -= dt;
-    if (P.dead <= 0) {
-      P.dead = 0;
-      endRag();
-      respawn();
-      P.hp = 20;
-      P.air = 12;
-      stats();
-    }
-    return;
-  }
-  if (options.freeMode) {
-    P.hp = 20;
-    return;
-  }
-  const h = P.rag ? rp(0) : [P.x, P.y + EYE, P.z];
-  if (world.isWaterAt(...h)) {
-    P.air -= dt;
-    if (P.air <= 0) {
-      P.air = 1;
-      hurt(2);
-    }
-  } else P.air = Math.min(12, P.air + dt * 5);
-  P.reg += dt;
-  if (P.reg > 5) {
-    P.reg = 0;
-    if (P.hp < 20) P.hp++;
-  }
-}
-
-/* tipos de inimigo: vida, tamanho, afunilamento, dano de contato, cor, o que deixa cair */
-const FT = {
-  spike: {
-    n: 'Espinhudo',
-    hp: 6,
-    s: 0.95,
-    t: 0.5,
-    d: 3,
-    c: '#5d3f58',
-    tip: 'Espinhudo: pula em cima de você.',
-  },
-  spit: {
-    n: 'Cuspe-Seiva',
-    hp: 5,
-    s: 1.1,
-    t: -0.22,
-    d: 1,
-    c: '#66713a',
-    tip: 'Cuspe-Seiva: atira seiva que gruda e deixa lento. Desvie!',
-  },
-  roll: {
-    n: 'Rolão',
-    hp: 9,
-    s: 1.05,
-    t: 0,
-    d: 1,
-    c: '#59636b',
-    tip: 'Rolão: quando ele tremer, saia da frente. Se bater na parede, fica tonto.',
-  },
-  moth: {
-    n: 'Mariposa-Brasa',
-    hp: 3,
-    s: 0.55,
-    t: 0.1,
-    d: 2,
-    c: '#d9693f',
-    tip: 'Mariposa-Brasa: voa e mergulha em você.',
-  },
-  stick: {
-    n: 'Grudento',
-    hp: 4,
-    s: 0.72,
-    t: 0.35,
-    d: 0,
-    c: '#2a3350',
-    tip: 'Grudento: ele se agarra em você. Aperte R para se soltar!',
-  },
-  golem: {
-    n: 'Colosso de Argila',
-    hp: 40,
-    s: 2.2,
-    t: 0.16,
-    d: 4,
-    c: '#4d5a74',
-    tip: 'Colosso de Argila! Pule na hora em que ele pisar no chão.',
-  },
-};
-for (const k in FT) FT[k].col = hexToLinear(FT[k].c);
-const seen = {},
-  globs = [],
-  SEIVA = hexToLinear('#e0a52a');
-function makeFoe(ft, x, y, z) {
-  const f = FT[ft],
-    b = new Body('mob', x, y, z, f.s, 0, f.t);
-  b.foe = true;
-  b.ft = ft;
-  b.hp = b.max = f.hp;
-  b.col = f.col;
-  b.fly = ft === 'moth';
-  b.st = '';
-  b.tm = 0;
-  b.cool = 0;
-  return b;
-}
-function mobDie(b) {
-  const c = b.c,
-    out = [];
-  splat(c[0], c[1], c[2], b.col, b.ft === 'golem' ? 40 : 18, b.ft === 'golem' ? 9 : 6);
-  sfx.pop();
-  if (!b.foe) out.push(FRUIT, FRUIT);
-  else if (b.ft === 'golem') {
-    out.push(AMBER, AMBER, CRYSTAL, CRYSTAL, CRYSTAL, FRUIT, FRUIT);
-    sfx.explode();
-    shake = 0.6;
-    toast('Você derrotou o Colosso de Argila!');
-  } else
-    out.push(
-      random() < 0.4
-        ? { spit: SPRING, roll: BITUMEN, moth: LANTERN, stick: CLAY }[b.ft] || CRYSTAL
-        : FRUIT,
-    );
-  for (const id of out) {
-    const d = new Body('drop', c[0] + random(-0.2, 0.2), c[1], c[2] + random(-0.2, 0.2), 0.34, id);
-    d.kick(random(-2, 2), 4, random(-2, 2), 1.5);
-    bodies.push(d);
-  }
-}
-function hop(b, a, k, h) {
-  b.head = a;
-  const x = Math.sin(a) * k,
-    z = Math.cos(a) * k;
-  for (let i = 0; i < 8; i++) {
-    b.V[i * 3] += x;
-    b.V[i * 3 + 2] += z;
-    b.V[i * 3 + 1] += (i >> 1) & 1 ? h * 1.15 : h;
-  }
-}
-function sees(b, d3) {
-  const c = b.c,
-    o = [c[0], c[1] + b.size * 0.3, c[2]],
-    t = [P.x - o[0], P.y + 1.1 - o[1], P.z - o[2]],
-    l = Math.hypot(...t) || 1;
-  return !ray(
-    o,
-    t.map((v) => v / l),
-    Math.min(l, d3) - 0.3,
-  );
-}
-function spitAt(b) {
-  const c = b.c,
-    o = [c[0] + Math.sin(b.head) * 0.5, c[1] + b.size * 0.45, c[2] + Math.cos(b.head) * 0.5],
-    dx = P.x + P.vx * 0.3 - o[0],
-    dz = P.z + P.vz * 0.3 - o[2],
-    dy = P.y + 1 - o[1],
-    d = Math.hypot(dx, dz),
-    t = clamp(d / 12, 0.35, 1.3);
-  globs.push({
-    X: o,
-    V: [dx / t + random(-0.5, 0.5), dy / t + 0.5 * GRAVITY * 0.55 * t, dz / t + random(-0.5, 0.5)],
-    life: 4,
-  });
-  for (let i = 0; i < 8; i++) if ((i >> 1) & 1) b.V[i * 3 + 1] -= 5;
-  sfx.spit();
-}
-function stepGlobs(dt) {
-  for (let k = globs.length; k--;) {
-    const g = globs[k];
-    g.life -= dt;
-    g.V[1] -= GRAVITY * 0.55 * dt;
-    const v = g.V.slice(),
-      hit = collision.movePoint(g.X, g.V, 0, dt, 0.14, 0.1, 2),
-      X = g.X;
-    const me =
-      !P.dead &&
-      !options.freeMode &&
-      Math.hypot(X[0] - P.x, X[2] - P.z) < 0.55 &&
-      X[1] > P.y - 0.1 &&
-      X[1] < P.y + PH + 0.1;
-    if (me) {
-      hurt(2, v[0] * 0.25, v[2] * 0.25);
-      P.slow = 2.6;
-      $('sap').style.opacity = 0.75;
-    }
-    if (me || hit || g.life < 0) {
-      splat(X[0], X[1], X[2], SEIVA, 8, 3);
-      poke(X[0], X[1], X[2], v[0] * 0.15, v[1] * 0.2, v[2] * 0.15, 0.5, 1.8);
-      sfx.globSplat();
-      globs.splice(k, 1);
-    }
-  }
-}
-function unstick() {
-  const b = P.stuck;
-  if (!b) return;
-  P.stuck = null;
-  b.st = '';
-  b.cool = 4;
-  b.think = 1.5;
-  const a = P.yaw + random(-0.6, 0.6);
-  b.kick(-Math.sin(a) * 8, 6, -Math.cos(a) * 8, 3);
-  b.hp -= 1;
-  sfx.pop();
-  splat(b.c[0], b.c[1], b.c[2], b.col, 8);
-}
-function stomp(b) {
-  const c = b.c,
-    y = c[1] - b.size * 0.5;
-  poke(c[0], y, c[2], 0, -6, 0, 12, 7);
-  sfx.land(1);
-  sfx.golemStomp();
-  splat(c[0], y + 0.2, c[2], ITEM_COLORS[CLAY], 10, 6);
-  const d = Math.hypot(P.x - c[0], P.z - c[2]);
-  if (d < 18) shake = Math.max(shake, 0.75 * (1 - d / 18));
-  if (
-    d < 6.5 &&
-    !options.freeMode &&
-    !P.dead &&
-    Math.abs(P.y - y) < 2 &&
-    (P.ground || P.rag) &&
-    P.inv <= 0
-  ) {
-    const k = 6 / (d + 0.5);
-    hurt(4, (P.x - c[0]) * k, (P.z - c[2]) * k);
-    P.vy = 9;
-    P.ground = false;
-    if (d < 3.5 && !P.rag && !P.dead) startRag(1.6);
-  }
-}
-function foeAI(b, dt) {
-  b.blink -= dt;
-  if (b.blink < -0.12) b.blink = random(2, 5);
-  const c = b.c,
-    F = FT[b.ft],
-    dx = P.x - c[0],
-    dz = P.z - c[2],
-    d = Math.hypot(dx, dz),
-    ang = Math.atan2(dx, dz),
-    live = !P.dead && !options.freeMode,
-    g = b.ground > 0;
-  b.cool -= dt;
-  b.tm -= dt;
-  if (d < 15 && live && !seen[b.ft] && sees(b, 15)) {
-    seen[b.ft] = 1;
-    toast(F.tip);
-  }
-  if (dayCycle.daylight > 0.65 && world.lightAt(c[0], c[1] + 0.4, c[2])[0] > 0.9) {
-    b.hp -= dt * (b.ft === 'golem' ? 2.5 : 1.2);
-    if (random() < dt * 9) splat(c[0], c[1] + 0.3, c[2], b.col, 1, 2);
-  }
-  if (P.stuck === b) {
-    // agarrado no jogador
-    if (!live || P.rag || b.held || d > 4) {
-      if (P.rag && live) unstick();
-      else {
-        P.stuck = null;
-        b.cool = 3;
-      }
-      return;
-    }
-    const f = basis(P.yaw).f,
-      t = [P.x + f[0] * 0.5, P.y + 0.95, P.z + f[2] * 0.5];
-    b.head = ang;
-    for (let i = 0; i < 24; i++)
-      b.V[i] +=
-        ((t[i % 3] - c[i % 3]) * 240 - (b.vc[i % 3] - [P.vx, P.vy, P.vz][i % 3]) * 22) * dt +
-        (i % 3 === 1 ? GRAVITY * dt : 0);
-    if (b.tm <= 0) {
-      b.tm = 1.4;
-      P.inv = 0;
-      hurt(1);
-      sfx.stickyBite();
-    }
-    return;
-  }
-  const reach =
-    d < b.size * 0.5 + 0.62 &&
-    P.y < c[1] + b.size * 0.45 &&
-    P.y + 1.6 > c[1] - b.size * 0.5 &&
-    !b.held &&
-    live;
-  if (reach) {
-    if (b.ft === 'stick') {
-      if (!P.stuck && b.cool <= 0 && !P.rag) {
-        P.stuck = b;
-        b.tm = 1;
-        sfx.hit();
-        toast('Um Grudento te agarrou! Aperte R para se soltar.');
-      }
-    } else if (b.st === 'charge') {
-      hurt(4, Math.sin(b.head) * 10, Math.cos(b.head) * 10);
-      if (!P.rag && !P.dead) startRag(1.5);
-      b.st = '';
-      b.think = 1.6;
-    } else hurt(F.d, (dx / (d + 0.1)) * 8, (dz / (d + 0.1)) * 8);
-  }
-  if (b.held) {
-    b.st = '';
-    return;
-  }
-  const chase = d < 26 && live;
-  b.think -= dt;
-  if (b.ft === 'moth') {
-    // circula no alto e mergulha
-    let v;
-    b.ph = (b.ph || random(6)) + dt * 1.1;
-    if (b.st === 'dive') {
-      v = [dx, P.y + 1 - c[1], dz];
-      const l = Math.hypot(...v) || 1;
-      v = v.map((q) => (q / l) * 9.5);
-      if (b.tm <= 0 || reach) {
-        b.st = '';
-        b.think = random(2, 3.6);
-      }
-    } else {
-      const tx = chase ? P.x + Math.cos(b.ph) * 4.5 : c[0] + Math.cos(b.ph) * 3,
-        tz = chase ? P.z + Math.sin(b.ph) * 4.5 : c[2] + Math.sin(b.ph) * 3,
-        ty = (chase ? P.y + 3.4 : c[1]) + Math.sin(clock.time * 2.3 + b.ph) * 0.6;
-      v = [tx - c[0], (ty - c[1]) * 1.6, tz - c[2]].map((q) => clamp(q, -5, 5));
-      if (world.isSolid(Math.floor(c[0]), Math.floor(c[1] - 1.2), Math.floor(c[2]))) v[1] = 2.5;
-      if (b.think <= 0 && chase && d < 11 && sees(b, 14)) {
-        b.st = 'dive';
-        b.tm = 1.1;
-        sfx.mothDive();
-      }
-    }
-    b.head = Math.atan2(v[0], v[2]);
-    const k = 1 - Math.exp(-5 * dt);
-    for (let i = 0; i < 24; i++) b.V[i] += (v[i % 3] - b.vc[i % 3]) * k;
-    return;
-  }
-  if (b.ft === 'roll') {
-    if (b.st === 'wind') {
-      b.head = ang;
-      for (let i = 0; i < 24; i++) b.V[i] += random(-26, 26) * dt * 8 * (i % 3 === 1 ? 0.3 : 1);
-      if (b.tm <= 0) {
-        b.st = 'charge';
-        b.tm = 1.7;
-        b.dir = ang;
-        b.free = true;
-        sfx.rollerCharge();
-      }
-      return;
-    }
-    if (b.st === 'charge') {
-      const f = [Math.sin(b.dir), 0, Math.cos(b.dir)],
-        k = 1 - Math.exp(-6 * dt),
-        sp = b.vc[0] * f[0] + b.vc[2] * f[2];
-      b.head = b.dir;
-      for (let i = 0; i < 8; i++) {
-        const q = i * 3,
-          rx = b.X[q] - c[0],
-          ry = b.X[q + 1] - c[1],
-          rz = b.X[q + 2] - c[2],
-          w = 17;
-        b.V[q] += (f[0] * 11.5 + f[0] * w * ry * 0.5 - b.V[q]) * k;
-        b.V[q + 2] += (f[2] * 11.5 + f[2] * w * ry * 0.5 - b.V[q + 2]) * k;
-        b.V[q + 1] -= (f[0] * rx + f[2] * rz) * w * 0.5 * k;
-      }
-      if (
-        world.isSolid(
-          Math.floor(c[0] + f[0] * 0.8),
-          Math.floor(c[1]),
-          Math.floor(c[2] + f[2] * 0.8),
-        )
-      ) {
-        if (
-          world.isSolid(
-            Math.floor(c[0] + f[0] * 0.8),
-            Math.floor(c[1] + 1),
-            Math.floor(c[2] + f[2] * 0.8),
-          ) ||
-          b.tm < 0.2
-        ) {
-          poke(c[0] + f[0] * 0.7, c[1], c[2] + f[2] * 0.7, f[0] * 7, 0, f[2] * 7, 2, 2.6);
-          b.st = 'dizzy';
-          b.tm = 2.4;
-          b.free = false;
-          b.kick(-f[0] * 8, 5, -f[2] * 8, 1);
-          sfx.land(1);
-        } else for (let i = 0; i < 8; i++) b.V[i * 3 + 1] += 60 * dt;
-      } else if (b.tm <= 0) {
-        b.st = '';
-        b.free = false;
-        b.think = 1.5;
-      }
-      return;
-    }
-    b.free = false;
-    if (b.st === 'dizzy') {
-      b.head += dt * 5;
-      if (b.tm <= 0) b.st = '';
-      return;
-    }
-    if (g && b.think <= 0) {
-      if (chase && d < 13 && d > 2.5 && Math.abs(P.y - c[1]) < 2.5 && sees(b, 14)) {
-        b.st = 'wind';
-        b.tm = 0.95;
-        sfx.rollerWarning();
-      } else {
-        b.think = random(0.8, 1.4);
-        hop(b, chase ? ang : b.head + random(-1, 1), 2.6, 5);
-      }
-    }
-    return;
-  }
-  if (b.ft === 'golem') {
-    if (g && b.fall < -3) stomp(b);
-    b.fall = g ? 0 : Math.min(b.fall || 0, b.vc[1]);
-    if (g && b.think <= 0) {
-      b.think = random(1.7, 2.5);
-      hop(b, chase ? ang : b.head + random(-0.8, 0.8), chase ? 3.6 : 1.6, 8.6);
-      sfx.golemHop();
-    }
-    return;
-  }
-  if (b.ft === 'spit') {
-    if (chase)
-      b.head += Math.atan2(Math.sin(ang - b.head), Math.cos(ang - b.head)) * Math.min(1, 6 * dt);
-    if (!g || b.think > 0) return;
-    if (chase && d < 5) {
-      b.think = 0.9;
-      hop(b, ang + Math.PI + random(-0.5, 0.5), 4.6, 7);
-    } else if (chase && d < 15 && sees(b, 17)) {
-      b.think = 2.3;
-      spitAt(b);
-    } else {
-      b.think = random(0.9, 1.5);
-      hop(b, chase ? ang : b.head + random(-1, 1), 3.4, 7);
-    }
-    return;
-  }
-  if (!g || b.think > 0) return;
-  const st = b.ft === 'stick';
-  b.think = st ? random(0.3, 0.75) : random(0.45, 1);
-  hop(
-    b,
-    chase && b.cool <= 0 ? ang : b.head + random(-1, 1),
-    chase ? (st ? 5.2 : 4.6) : 2.6,
-    st ? 6.6 : 7.5,
-  );
-  if (d < 16) st ? sfx.stickyHop() : sfx.spikeHop();
-}
-function pickFoe(cave) {
-  const n = dayCycle.nights >= 2,
-    w = cave
-      ? { spike: 3, roll: 3, stick: 3, spit: n ? 2 : 0 }
-      : { spike: 4, stick: 2, moth: 3, spit: n ? 3 : 0, roll: n ? 2 : 0 };
-  let q = 0;
-  for (const k in w) q += w[k];
-  q *= Math.random();
-  for (const k in w) if ((q -= w[k]) < 0) return k;
-  return 'spike';
-}
-function spawnFoes() {
-  if (options.freeMode || P.dead) return;
-  let n = 0,
-    big = false;
-  for (const b of bodies)
-    if (b.foe) {
-      n++;
-      big = big || b.ft === 'golem';
-    }
-  if (n >= 7) return;
-  const a = random(6.28),
-    r = random(13, 28),
-    x = Math.floor(P.x + Math.cos(a) * r),
-    z = Math.floor(P.z + Math.sin(a) * r);
-  for (let y = Math.min(WORLD_HEIGHT - 6, Math.floor(P.y) + 9); y > Math.max(1, P.y - 9); y--) {
-    if (!world.isSolid(x, y, z) || world.getBlock(x, y + 1, z) || world.getBlock(x, y + 2, z))
-      continue;
-    const l = world.lightAt(x + 0.5, y + 1.2, z + 0.5);
-    if (l[1] > 0.15 || l[0] * dayCycle.daylight > 0.22) continue;
-    const cave = l[0] < 0.6;
-    if (!cave && dayCycle.nights >= 2 && !big && random() < 0.05) {
-      let free = true;
-      for (let i = -1; i < 2 && free; i++)
-        for (let k = -1; k < 2 && free; k++)
-          for (let h = 1; h < 5; h++)
-            if (world.getBlock(x + i, y + h, z + k)) {
-              free = false;
-              break;
-            }
-      if (free) {
-        bodies.push(makeFoe('golem', x + 0.5, y + 2.4, z + 0.5));
-        return;
-      }
-    }
-    const t = pickFoe(cave);
-    bodies.push(makeFoe(t, x + 0.5, y + (t === 'moth' ? 2 : 1.65), z + 0.5));
-    return;
-  }
-}
 const SPIKE = hexToLinear('#d9cdb0');
-
-/* ---------- mirar, quebrar, colocar ---------- */
-let target = null,
-  tBody = null,
-  mining = 0,
-  mineKey = '',
-  grab = null,
-  placeT = 0,
-  hitT = 0,
-  cam = { p: [0, 0, 0], r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, -1] };
-function lookDir() {
-  const c = Math.cos(P.pitch);
-  return [-Math.sin(P.yaw) * c, Math.sin(P.pitch), -Math.cos(P.yaw) * c];
-}
-function ray(o, d, max) {
-  const hit = castRay(world, o, d, max);
-  return hit && { p: hit.block, n: hit.normal, t: hit.distance, id: hit.id };
-}
-function aim() {
-  if (P.rag) {
-    target = tBody = null;
-    return;
-  }
-  const o = [P.x, P.y + EYE, P.z],
-    d = lookDir();
-  target = ray(o, d, 5.2);
-  let best = target ? target.t : 5.2;
-  tBody = null;
-  for (const b of bodies) {
-    if (b.kind === 'drop') continue;
-    const x = b.c[0] - o[0],
-      y = b.c[1] - o[1],
-      z = b.c[2] - o[2],
-      t = x * d[0] + y * d[1] + z * d[2];
-    if (t < 0 || t > best + 0.3) continue;
-    const q = x * x + y * y + z * z - t * t;
-    if (q < (b.size * 0.62) ** 2) {
-      tBody = b;
-      best = t;
-    }
-  }
-  if (tBody) target = null;
-}
-
-function mineSpeed(id) {
-  if (options.freeMode) return 3;
-  const h = inventory.heldTool,
-    ok = h && h.type === BLOCKS[id].tool;
-  if (BLOCKS[id].tier && !(ok && h.tier >= BLOCKS[id].tier)) return 0.3;
-  return ok ? 1.1 + h.tier * 0.75 : 1;
-}
-function breakBlock(p, id) {
-  const [x, y, z] = p;
-  world.setBlock(x, y, z, 0);
-  poke(x + 0.5, y + 0.5, z + 0.5, 0, 0, 0, -5, 2.4);
-  sfx.pop();
-  splat(x + 0.5, y + 0.5, z + 0.5, ITEM_COLORS[id], 9);
-  const hq = inventory.heldTool,
-    need = BLOCKS[id].tier || 0;
-  inventory.wearTool();
-  if (!options.freeMode && need && !(hq && hq.type === 0 && hq.tier >= need)) {
-    toast('Precisa de uma ' + pickaxeNameForTier(need) + ' (ou melhor) para coletar isso.');
-    return;
-  }
-  if (id === LEAF && random() < 0.22) {
-    const j = new Body('drop', x + 0.5, y + 0.5, z + 0.5, 0.3, FRUIT);
-    j.kick(random(-1.5, 1.5), 3, random(-1.5, 1.5), 1);
-    bodies.push(j);
-  }
-  const b = new Body('drop', x + 0.5, y + 0.5, z + 0.5, 0.36, id);
-  b.kick(random(-1.5, 1.5), 3.5, random(-1.5, 1.5), 1.5);
-  bodies.push(b);
-}
-function use() {
-  // clique direito
-  if (tBody && tBody.ft === 'golem') {
-    toast('Pesado demais para agarrar!');
-    return;
-  }
-  if (tBody) {
-    grab = tBody;
-    grab.held = true;
-    if (grab.kind === 'block' && grab.id === BARREL && !grab.fuse) {
-      grab.fuse = 2.4;
-      sfx.fuse();
-    }
-    return;
-  }
-  if (!target) return;
-  placeT = 0.24;
-  if (target.id === BARREL) {
-    const [x, y, z] = target.p;
-    world.setBlock(x, y, z, 0);
-    const b = new Body('block', x + 0.5, y + 0.5, z + 0.5, 0.95, BARREL);
-    b.fuse = 2.2;
-    b.kick(0, 3.5, 0, 0.6);
-    bodies.push(b);
-    sfx.fuse();
-    toast('Corre! Vai estourar!');
-    return;
-  }
-  if (target.id === WORKBENCH && !input.keys.KeyC) {
-    openBag(3);
-    return;
-  }
-  const id = inventory.hotbar[inventory.selected];
-  if (id === FRUIT) {
-    eat();
-    return;
-  }
-  if (!isBlock(id)) return;
-  const x = target.p[0] + target.n[0],
-    y = target.p[1] + target.n[1],
-    z = target.p[2] + target.n[2];
-  if (y >= WORLD_HEIGHT || SOLID[world.getBlock(x, y, z)]) return;
-  if (!options.freeMode && inventory.counts[id] <= 0) {
-    toast('Acabou: ' + ITEMS[id].name);
-    return;
-  }
-  if (
-    x + 1 > P.x - PW &&
-    x < P.x + PW &&
-    z + 1 > P.z - PW &&
-    z < P.z + PW &&
-    y + 1 > P.y &&
-    y < P.y + PH
-  )
-    return;
-  world.setBlock(x, y, z, id);
-  if (!options.freeMode) inventory.counts[id]--;
-  P.swing = 1;
-  field.squeezeBlock(x, y, z);
-  poke(x + 0.5, y + 0.5, z + 0.5, 0, 0, 0, 2.2, 2.6);
-  sfx.place();
-  inventory.refresh();
-}
-function throwBlock() {
-  if (P.rag) return;
-  const id = inventory.hotbar[inventory.selected];
-  if (!isBlock(id)) return;
-  if (!options.freeMode && inventory.counts[id] <= 0) {
-    toast('Acabou: ' + ITEMS[id].name);
-    return;
-  }
-  if (!options.freeMode) inventory.counts[id]--;
-  inventory.refresh();
-  const d = lookDir(),
-    o = [P.x, P.y + EYE - 0.15, P.z],
-    h = ray(o, d, 1.1);
-  const k = h ? Math.max(0, h.t - 0.5) : 0.9,
-    b = new Body('block', o[0] + d[0] * k, o[1] + d[1] * k, o[2] + d[2] * k, 0.7, id);
-  b.kick(P.vx + d[0] * 13, P.vy * 0.5 + d[1] * 13 + 2.5, P.vz + d[2] * 13, 1.6);
-  if (id === BARREL) {
-    b.fuse = 2;
-    sfx.fuse();
-  }
-  bodies.push(b);
-  P.swing = 1;
-  sfx.jump();
-}
-function stepActions(dt) {
-  aim();
-  P.swing = Math.max(0, P.swing - dt * 4.2);
-  placeT -= dt;
-  hitT -= dt;
-  if (P.rag) {
-    mining = 0;
-    return;
-  }
-  const d = lookDir();
-  if (input.leftButton && tBody && hitT <= 0) {
-    hitT = 0.35;
-    P.swing = 1;
-    const b = tBody;
-    for (let i = 0; i < 8; i++) {
-      const w = (0.6 + 0.5 * random()) * (b.ft === 'golem' ? 0.12 : b.ft === 'roll' ? 0.55 : 1);
-      b.V[i * 3] += d[0] * 10 * w;
-      b.V[i * 3 + 1] += (d[1] * 8 + 4.5) * w;
-      b.V[i * 3 + 2] += d[2] * 10 * w;
-    }
-    if (b.ft === 'golem') b.think = Math.max(b.think, 0.2);
-    else b.think = b.foe ? 0.7 : 1.5;
-    if (b.st === 'wind') b.st = '';
-    {
-      const h = inventory.heldTool;
-      b.hp -=
-        (b.st === 'dizzy' ? 2 : 1) *
-        (h ? (h.type === 3 ? 1.5 + h.tier * 1.5 : h.type === 1 ? 1 + h.tier * 0.8 : 1.5) : 1);
-      inventory.wearTool(h && h.type === 3 ? 1 : 2);
-    }
-    splat(b.c[0], b.c[1], b.c[2], b.col || ITEM_COLORS[b.id], 6);
-    sfx.hit();
-  }
-  if (input.leftButton && target) {
-    const k = target.p.join();
-    if (k !== mineKey) {
-      mineKey = k;
-      mining = 0;
-    }
-    const def = ITEMS[target.id];
-    mining += (dt / def.hardness) * mineSpeed(target.id);
-    if (P.swing <= 0) {
-      P.swing = 1;
-      const p = target.p,
-        n = target.n;
-      poke(
-        p[0] + 0.5 + n[0] * 0.5,
-        p[1] + 0.5 + n[1] * 0.5,
-        p[2] + 0.5 + n[2] * 0.5,
-        -n[0] * 4,
-        -n[1] * 4,
-        -n[2] * 4,
-        0,
-        1.5,
-      );
-      sfx.scrape();
-    }
-    poke(
-      target.p[0] + 0.5,
-      target.p[1] + 0.5,
-      target.p[2] + 0.5,
-      0,
-      0,
-      0,
-      -26 * dt * Math.min(mining, 1),
-      1.3,
-    );
-    if (mining >= 1) {
-      mining = 0;
-      breakBlock(target.p, target.id);
-    }
-  } else mining = 0;
-  if (input.rightButton && placeT <= 0 && !grab && target && target.id !== BARREL) use();
-  if (grab) {
-    const b = grab;
-    if (!input.rightButton || bodies.indexOf(b) < 0 || !near(b.c, 9)) {
-      b.held = false;
-      grab = null;
-    } else {
-      const g = [P.x + d[0] * 2.7, P.y + EYE + d[1] * 2.7, P.z + d[2] * 2.7];
-      for (let i = 0; i < 8; i++) {
-        const w = (i >> 1) & 1 ? 1.5 : 0.5;
-        for (let a = 0; a < 3; a++) b.V[i * 3 + a] += ((g[a] - b.c[a]) * 70 * w - b.vc[a] * 9) * dt;
-        b.V[i * 3 + 1] += GRAVITY * dt;
-      }
-    }
-  }
-}
-
 /* ---------- matrizes e desenho ---------- */
 
 const rp = (i) => [RX[i * 3], RX[i * 3 + 1], RX[i * 3 + 2]];
@@ -2038,15 +335,16 @@ function visible(pl, x, z) {
   }
   return true;
 }
+let cam = { p: [0, 0, 0], r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, -1] };
 let camL = 9,
   fov = (75 * Math.PI) / 180,
   VP,
   curE = null,
   fpv = true;
 function calcCam(dt) {
-  const d = lookDir(),
-    b = basis(P.yaw);
-  let r = b.r,
+  const d = player.lookDirection,
+    { right } = player.sides;
+  let r = right,
     f = d,
     u = cross(r, f),
     p;
@@ -2068,7 +366,7 @@ function calcCam(dt) {
   } else if (fpv) {
     const hs = clamp(Math.hypot(P.vx, P.vz) / 5, 0, 1.4),
       bob = P.ground ? Math.abs(Math.sin(P.phase)) * 0.055 * hs : 0;
-    p = [P.x + P.sink[0], P.y + EYE - P.low * 0.22 + P.sink[1] + bob, P.z + P.sink[2]];
+    p = [P.x + P.sink[0], P.y + EYE_HEIGHT - P.low * 0.22 + P.sink[1] + bob, P.z + P.sink[2]];
     const ro = Math.sin(P.phase) * 0.008 * hs;
     u = normalize(u.map((v, i) => v + r[i] * ro));
     r = cross(f, u);
@@ -2077,8 +375,8 @@ function calcCam(dt) {
         ? [RX[3], RX[4] + 0.5, RX[5]]
         : [P.x + P.sink[0], P.y + 1.5 + P.sink[1], P.z + P.sink[2]],
       bk = [-d[0], -d[1], -d[2]],
-      h = ray(o, bk, 4.6),
-      l = h ? Math.max(0.3, h.t - 0.25) : 4.4;
+      h = castRay(world, o, bk, 4.6),
+      l = h ? Math.max(0.3, h.distance - 0.25) : 4.4;
     camL = l;
     p = [o[0] + bk[0] * l, o[1] + bk[1] * l, o[2] + bk[2] * l];
   }
@@ -2147,7 +445,7 @@ function drawPlayer(head) {
   const limb = (a, b, w0, w1, c) => {
     const A = rp(a),
       C = rp(b),
-      q = clamp(Math.sqrt(pd(a, b) / (Math.hypot(...subtract(A, C)) + 0.01)), 0.6, 1.35);
+      q = clamp(Math.sqrt(restDistance(a, b) / (Math.hypot(...subtract(A, C)) + 0.01)), 0.6, 1.35);
     draw(mPill, boneBox(A, C, w0 * q, w1 * q, (w0 + w1) * 0.5 * q, rt, 0.08), c, m);
   };
   limb(13, 7, 0.21, 0.18, CALC);
@@ -2207,7 +505,7 @@ function drawFoe(b, l) {
     draw(mPill, TC, b.col, m, [-w, 0, -w], [1 + 2 * w, 1, 1 + 2 * w]);
     draw(mPill, TC, RING, m, [0.06, 0.86, 0.06], [0.88, 0.18, 0.88]);
     draw(mBall, TC, DARK, m, [0.17, 0.9, 0.17], [0.66, 0.17, 0.66]);
-    draw(mBall, TC, SEIVA, [l[0], l[1], 0.35, 0], [0.27, 0.93, 0.27], [0.46, 0.13, 0.46]);
+    draw(mBall, TC, SAP_COLOR, [l[0], l[1], 0.35, 0], [0.27, 0.93, 0.27], [0.46, 0.13, 0.46]);
     for (const [x, z] of [
       [-0.14, 0.36],
       [0.86, 0.36],
@@ -2336,10 +634,10 @@ function drawBodies(pl) {
         TC[i * 3 + k] =
           g.X[k] + (((i >> k) & 1) - 0.5) * 0.34 * (1 + 0.18 * Math.sin(clock.time * 19 + k * 2));
     const l = world.lightAt(...g.X);
-    draw(mBall, TC, SEIVA, [l[0], l[1], 0.35, 0]);
+    draw(mBall, TC, SAP_COLOR, [l[0], l[1], 0.35, 0]);
   }
   for (const b of bodies) {
-    if (pl && !near(b.c, 60)) continue;
+    if (pl && !isNear(b.c, player, 60)) continue;
     for (let i = 0; i < 24; i++) TC[i] = b.X[i] + b.off[i % 3];
     const l = world.lightAt(b.c[0], b.c[1] + 0.3, b.c[2]);
     if (b.foe) drawFoe(b, l);
@@ -2426,7 +724,7 @@ function drawBodies(pl) {
         );
     });
   }
-  for (const p of particles.droplets) {
+  for (const p of game.particles.droplets) {
     const s = p.size * Math.min(1, p.life * 3),
       v = Math.min(0.12, Math.hypot(...p.velocity) * 0.012);
     for (let i = 0; i < 8; i++) {
@@ -2437,26 +735,6 @@ function drawBodies(pl) {
     }
     const l = world.lightAt(...p.position);
     draw(mBall, TC, p.color, [l[0], l[1], 0, 0]);
-  }
-}
-// braço em primeira pessoa, com mola
-const sw = [0, 0, 0],
-  swV = [0, 0, 0];
-let lastYaw = 0,
-  lastPitch = 0;
-function stepArm(dt) {
-  const dy = P.yaw - lastYaw,
-    dp = P.pitch - lastPitch;
-  lastYaw = P.yaw;
-  lastPitch = P.pitch;
-  swV[0] += dy * 2.6;
-  swV[1] -= dp * 2.6 + P.vy * dt * 0.35;
-  const hs = clamp(Math.hypot(P.vx, P.vz) / 5, 0, 1.4);
-  swV[1] += Math.sin(P.phase * 2) * hs * dt * 4;
-  swV[0] += Math.cos(P.phase) * hs * dt * 3;
-  for (let a = 0; a < 3; a++) {
-    swV[a] += ((-sw[a] * 170) / options.softness - swV[a] * 7) * dt;
-    sw[a] = clamp(sw[a] + swV[a] * dt, -0.28, 0.28);
   }
 }
 function camPt(x, y, z) {
@@ -2747,13 +1025,13 @@ function render(dt) {
   if (!fpv) {
     if (camL > 1.1) drawPlayer(true);
   } else if (P.rag) drawPlayer(false);
-  if (target && running) {
+  if (game.aim.block && running) {
     const v = [],
       q = [];
     for (let i = 0; i < 8; i++) {
-      const X = target.p[0] + (i & 1),
-        Y = target.p[1] + ((i >> 1) & 1),
-        Z = target.p[2] + (i >> 2),
+      const X = game.aim.block.block[0] + (i & 1),
+        Y = game.aim.block.block[1] + ((i >> 1) & 1),
+        Z = game.aim.block.block[2] + (i >> 2),
         o = [0, 0, 0];
       field.addNodeOffset(X, Y, Z, o);
       const g = 0.012;
@@ -2872,7 +1150,7 @@ function toast(t) {
 function setSlot(i) {
   if (!pick) return;
   inventory.assignSlot(i, pick);
-  sfx.place();
+  events.emit('slot:assigned');
 }
 function bagUI() {
   inventory.refresh();
@@ -2939,7 +1217,7 @@ $('bag').addEventListener('pointerdown', (e) => {
       drag = pick;
       ghost.style.background = itemIcon(pick);
     }
-    if (pick === FRUIT && e.button === 2) eat();
+    if (pick === FRUIT && e.button === 2) survival.eat();
   } else if (d.cell) e.button === 2 ? craftingGrid.take(+d.cell) : craftingGrid.put(+d.cell, pick);
   else if (d.out) craftingGrid.craft();
   else setSlot(+d.slot);
@@ -3096,14 +1374,15 @@ $('fresh').onclick = () => {
     upload(c.clearMesh, null, 0);
   }
   world.startOver(seed);
-  bodies.length = globs.length = 0;
-  particles.clear();
-  waterFlow.clear();
+  entities.clear();
+  game.sapBalls.clear();
+  game.particles.clear();
+  game.waterFlow.clear();
   fallingBlocks.clear();
   P.stuck = null;
   P.slow = 0;
   $('sap').style.opacity = 0;
-  if (P.rag) endRag();
+  if (P.rag) ragdoll.stop();
   dayCycle.reset();
   respawn();
   field.reset();
@@ -3136,12 +1415,12 @@ cv.addEventListener('mousedown', (e) => {
   if (!document.pointerLockElement && noLock) lock();
   if (e.button === 0) {
     input.leftButton = true;
-    hitT = 0;
+    game.hands.readyToHit();
   }
   if (e.button === 2 && !P.rag) {
     input.rightButton = true;
-    aim();
-    use();
+    game.aim.update();
+    game.hands.use();
   }
 });
 addEventListener('mouseup', (e) => {
@@ -3176,7 +1455,7 @@ addEventListener('keydown', (e) => {
   input.keys[e.code] = true;
   if (e.repeat) return;
   if (e.code.startsWith('Digit')) select((+e.code[5] + 9) % 10);
-  if (e.code === 'KeyF') eat();
+  if (e.code === 'KeyF') survival.eat();
   if (e.code === 'Space') {
     if (options.freeMode && !P.rag && clock.time - (P.sp || -9) < 0.32) {
       P.fly = !P.fly;
@@ -3185,14 +1464,14 @@ addEventListener('keydown', (e) => {
     } else P.sp = clock.time;
   }
   if (e.code === 'KeyR' && !P.dead) {
-    if (P.rag) endRag();
-    else startRag();
+    if (P.rag) ragdoll.stop();
+    else ragdoll.start();
   }
   if (e.code === 'KeyV') {
     if (P.rag) P.ragCam3 = !P.ragCam3;
     else P.cam3 = !P.cam3;
   }
-  if (e.code === 'KeyQ') throwBlock();
+  if (e.code === 'KeyQ') game.hands.throwBlock();
 });
 addEventListener('keyup', (e) => {
   input.keys[e.code] = false;
@@ -3253,7 +1532,7 @@ if (save) {
   dayCycle.time = save.day || 0.12;
   [P.x, P.y, P.z, P.yaw, P.pitch] = save.p;
   if (![P.x, P.y, P.z].every(isFinite)) respawn();
-  snapPose();
+  limbs.snap();
 } else {
   inventory.hotbar[9] = FRUIT;
   respawn();
@@ -3261,20 +1540,7 @@ if (save) {
 let last = performance.now(),
   fps = 60,
   infoT = 0,
-  saveT = 0,
-  mobT = 0;
-function sim(dt) {
-  clock.advance(dt);
-  collision.startStep();
-  field.follow(P.x, P.y + 1, P.z);
-  stepPlayer(dt);
-  if (!P.rag) stepPose(dt);
-  stepArm(dt);
-  stepBodies(dt);
-  stepGlobs(dt);
-  fallingBlocks.step(dt);
-  field.step(dt);
-}
+  saveT = 0;
 function frame(now) {
   requestAnimationFrame(frame);
   let dt = Math.min((now - last) / 1000, 0.05);
@@ -3283,19 +1549,10 @@ function frame(now) {
   fps += (1 / dt - fps) * 0.05;
   updateChunks(P.x, P.z, running ? 6 : 12);
   if (running) {
-    dayCycle.advance(dt);
-    const n = Math.ceil(dt / 0.0168);
-    for (let i = 0; i < n; i++) sim(dt / n);
-    stepLife(dt);
-    stepActions(dt);
-    waterFlow.step(dt);
+    stepGame(game, dt);
+    showBoss();
     music.update(dayCycle.daylight);
-    mobT -= dt;
-    if (mobT < 0) {
-      mobT = 0.6;
-      spawnMobs();
-      if (random() < 0.55) spawnFoes();
-    }
+    game.spawner.step(dt);
     saveT += dt;
     if (saveT > 12 && fallingBlocks.isIdle) {
       saveT = 0;
@@ -3311,13 +1568,16 @@ function frame(now) {
       goals.update();
     }
     const r = $('ring');
-    r.setAttribute('opacity', mining > 0 && target && target.id !== BEDROCK ? 1 : 0);
-    r.setAttribute('stroke-dashoffset', 94.3 * (1 - clamp(mining, 0, 1)));
+    r.setAttribute(
+      'opacity',
+      game.mining.progress > 0 && game.aim.block && game.aim.block.id !== BEDROCK ? 1 : 0,
+    );
+    r.setAttribute('stroke-dashoffset', 94.3 * (1 - clamp(game.mining.progress, 0, 1)));
   } else {
     clock.advance(dt);
     field.follow(P.x, P.y + 1, P.z);
     if (random() < dt * 1.2)
-      poke(P.x + random(-8, 8), P.y + random(-2, 2), P.z + random(-8, 8), 0, -3, 0, 2, 3);
+      field.push([P.x + random(-8, 8), P.y + random(-2, 2), P.z + random(-8, 8)], [0, -3, 0], 3, 2);
     field.step(Math.min(dt, 0.0168));
     if (!save && !tips) {
       P.yaw += dt * 0.05;
@@ -3328,50 +1588,3 @@ function frame(now) {
 }
 inventory.refresh();
 requestAnimationFrame(frame);
-Object.defineProperty(P, 'night', {
-  get: () => dayCycle.nights,
-  set: (nights) => {
-    dayCycle.nights = nights;
-  },
-});
-window.JellyCraft = {
-  P,
-  bodies,
-  keys: input.keys,
-  opt: options.values,
-  inv: () => inventory.counts,
-  falls: fallingBlocks.columns,
-  gq: fallingBlocks.waiting,
-  settle: () => fallingBlocks.settle(),
-  treeAt: (x, z) => world.terrain.treeAt(x, z),
-  treeQ: fallingBlocks.lostTrunks,
-  makeFoe,
-  globs,
-  FT,
-  spawnFoes,
-  pickFoe,
-  give: (id, quantity) => inventory.give(id, quantity),
-  match: () => craftingGrid.findRecipe(),
-  grid: () => craftingGrid.cells.map((cell) => cell && { id: cell.id, n: cell.count }),
-  dur: () => inventory.usesLeft,
-  held: () => inventory.heldTool,
-  goal: () => goals.completed,
-  hurt,
-  eat,
-  HOT: inventory.hotbar,
-  biome: (x, z) => world.terrain.biomeAt(x, z),
-  topY: (x, z) => world.topBlockHeight(x, z),
-  getB: (x, y, z) => world.getBlock(x, y, z),
-  setB: (x, y, z, id) => world.setBlock(x, y, z, id),
-  poke,
-  startRag,
-  endRag,
-  explode,
-  RX,
-  D: field.displacement,
-  V: field.velocity,
-  frameInfo: () => ({ fps, chunks: world.chunks.size }),
-  setDay: (time) => (dayCycle.time = time),
-  Body,
-  sim,
-};

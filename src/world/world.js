@@ -128,7 +128,23 @@ export class World {
     if (blocks[index] === LOG && id !== LOG) this.events.emit('trunk:lost', { x, z, delay: 0.35 });
     blocks[index] = id;
     this.rememberBlock(x, y, z, id);
+    this.#markForMeshing(x, z);
     this.events.emit('block:changed', { x, y, z, id });
+  }
+
+  /** Pede para redesenhar este pedaço e os vizinhos; os que encostam no bloco, sem esperar. */
+  #markForMeshing(x, z) {
+    const localX = x & 15;
+    const localZ = z & 15;
+    const isClose = (side, local) => !side || (side < 0 ? local < 1 : local > CHUNK_SIZE - 2);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const chunk = this.findChunk((x >> 4) + dx, (z >> 4) + dz);
+        if (!chunk) continue;
+        chunk.needsMesh = true;
+        if (isClose(dx, localX) && isClose(dz, localZ)) chunk.meshNow = true;
+      }
+    }
   }
 
   /** Anota um bloco entre as mudanças do jogador, sem mexer no mundo. */
